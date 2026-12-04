@@ -1,0 +1,36 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & local config (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+k8s/secret.yaml
+k8s/*.secret.yaml
+
+# Local datasets, trained artifacts & plots (track curated benchmark figures explicitly if desired)
+data/
+artifacts/
+*.parquet
+*.db
+*.sqlite
+*.sqlite3
+*.pt
+*.pth
+*.onnx
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

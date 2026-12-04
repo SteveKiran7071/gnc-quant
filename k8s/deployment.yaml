@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnc-quant-trader
+  namespace: trading
+  labels:
+    app: gnc-quant-trader
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gnc-quant-trader
+  template:
+    metadata:
+      labels:
+        app: gnc-quant-trader
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: trader
+          image: gnc-quant:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 8000
+          env:
+            - name: TRADING_MODE
+              value: "paper"
+          envFrom:
+            - secretRef:
+                name: alpaca-paper-credentials
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
