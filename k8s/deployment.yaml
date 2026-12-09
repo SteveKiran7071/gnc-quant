@@ -22,7 +22,20 @@ spec:
       containers:
         - name: trader
           image: gnc-quant:latest
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Never
+          args:
+            - "--strategy"
+            - "onnx"
+            - "--onnx-model"
+            - "/app/models/SPY_gnc_sequence.onnx"
+            - "--timeframe"
+            - "1Hour"
+            - "--poll-seconds"
+            - "300"
+            - "--ema-alpha"
+            - "0.15"
+            - "--deadband"
+            - "0.03"
           ports:
             - name: metrics
               containerPort: 8000
@@ -32,6 +45,18 @@ spec:
           envFrom:
             - secretRef:
                 name: alpaca-paper-credentials
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 15
           resources:
             requests:
               cpu: "100m"

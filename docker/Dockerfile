@@ -1,4 +1,4 @@
-# Slim CPU-only runtime image for k3s deployment (onnxruntime + lightgbm, no CUDA)
+# Slim CPU-only runtime image for k3s deployment (onnxruntime + lightgbm, zero PyTorch/CUDA)
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -15,10 +15,12 @@ WORKDIR /app
 
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
+COPY artifacts/models ./models
 
 # Install ONLY core runtime dependencies (excludes dev and PyTorch training group)
 RUN uv sync --frozen --no-default-groups
 
 EXPOSE 8000
 
-CMD ["uv", "run", "--no-sync", "python", "-m", "gnc_quant"]
+ENTRYPOINT ["uv", "run", "--no-sync", "python", "-m", "gnc_quant"]
+CMD ["--strategy", "onnx", "--onnx-model", "/app/models/SPY_gnc_sequence.onnx", "--poll-seconds", "300"]

@@ -1,0 +1,260 @@
+# LAN-only Grafana deployment in the existing `monitoring` namespace on kiran.
+# Auto-provisions the Prometheus datasource and the GNC-Quant Telemetry Ground Station dashboard.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  namespace: monitoring
+data:
+  datasource.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        uid: prometheus
+        access: proxy
+        url: http://prometheus-server.monitoring.svc.cluster.local:9090
+        isDefault: true
+        editable: false
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: gnc-quant
+        orgId: 1
+        folder: GNC-Quant
+        type: file
+        disableDeletion: false
+        updateIntervalSeconds: 30
+        options:
+          path: /var/lib/grafana/dashboards
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-gnc-quant
+  namespace: monitoring
+data:
+  gnc-quant-ground-station.json: |
+    {
+      "uid": "gnc-quant-telemetry",
+      "title": "GNC-Quant Telemetry Ground Station",
+      "tags": ["gnc-quant", "trading", "kalman", "onnx"],
+      "timezone": "utc",
+      "schemaVersion": 39,
+      "refresh": "15s",
+      "time": { "from": "now-6h", "to": "now" },
+      "templating": {
+        "list": [
+          {
+            "name": "symbol",
+            "type": "query",
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "query": "label_values(gnc_quant_market_price_usd, symbol)",
+            "refresh": 2,
+            "includeAll": false,
+            "multi": false,
+            "current": { "text": "SPY", "value": "SPY" }
+          }
+        ]
+      },
+      "panels": [
+        {
+          "id": 1,
+          "type": "stat",
+          "title": "Paper Equity (USD)",
+          "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+          "targets": [{ "expr": "gnc_quant_account_equity_usd", "refId": "A" }]
+        },
+        {
+          "id": 2,
+          "type": "stat",
+          "title": "Available Cash (USD)",
+          "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 2 } },
+          "targets": [{ "expr": "gnc_quant_account_cash_usd", "refId": "A" }]
+        },
+        {
+          "id": 3,
+          "type": "stat",
+          "title": "Safety Kill Switch (0=OK, 1=TRIPPED)",
+          "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "red", "value": 1 }
+                ]
+              }
+            }
+          },
+          "targets": [{ "expr": "max(gnc_quant_kill_switch_active)", "refId": "A" }]
+        },
+        {
+          "id": 4,
+          "type": "stat",
+          "title": "ONNX Inference p95 Latency (ms)",
+          "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "ms", "decimals": 3 } },
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.95, sum(rate(gnc_quant_inference_latency_ms_bucket[15m])) by (le))",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "type": "timeseries",
+          "title": "Navigation: Market Price vs. Kalman Filtered Price ($symbol)",
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "currencyUSD" } },
+          "targets": [
+            { "expr": "gnc_quant_market_price_usd{symbol=\"$symbol\"}", "legendFormat": "Measured Close", "refId": "A" },
+            { "expr": "gnc_quant_kalman_price_est_usd{symbol=\"$symbol\"}", "legendFormat": "Kalman Level Est.", "refId": "B" }
+          ]
+        },
+        {
+          "id": 6,
+          "type": "timeseries",
+          "title": "Navigation: Kalman Velocity (bps/bar) & Trend SNR ($symbol)",
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "expr": "gnc_quant_kalman_velocity_bps{symbol=\"$symbol\"}", "legendFormat": "Velocity (bps)", "refId": "A" },
+            { "expr": "gnc_quant_kalman_trend_snr{symbol=\"$symbol\"}", "legendFormat": "Trend SNR", "refId": "B" }
+          ]
+        },
+        {
+          "id": 7,
+          "type": "timeseries",
+          "title": "Filter Consistency: Normalized Innovation Squared (NIS, Optimal ≈ 1.0)",
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "expr": "gnc_quant_kalman_nis", "legendFormat": "{{symbol}} NIS", "refId": "A" }
+          ]
+        },
+        {
+          "id": 8,
+          "type": "timeseries",
+          "title": "Adaptive Annualized Volatility Regime",
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "fieldConfig": { "defaults": { "unit": "percentunit" } },
+          "targets": [
+            { "expr": "gnc_quant_kalman_annual_vol", "legendFormat": "{{symbol}} Vol", "refId": "A" }
+          ]
+        },
+        {
+          "id": 9,
+          "type": "timeseries",
+          "title": "Guidance & Control: Signal, Actual Weight vs. Target Weight ($symbol)",
+          "gridPos": { "h": 7, "w": 12, "x": 0, "y": 19 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "expr": "gnc_quant_strategy_signal{symbol=\"$symbol\"}", "legendFormat": "Signal ({{strategy}})", "refId": "A" },
+            { "expr": "gnc_quant_position_weight{symbol=\"$symbol\"}", "legendFormat": "Actual Weight", "refId": "B" },
+            { "expr": "gnc_quant_target_weight{symbol=\"$symbol\"}", "legendFormat": "Target Weight", "refId": "C" }
+          ]
+        },
+        {
+          "id": 10,
+          "type": "timeseries",
+          "title": "Actuation & Health: Orders Submitted & Loop Cycles",
+          "gridPos": { "h": 7, "w": 12, "x": 12, "y": 19 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "expr": "gnc_quant_orders_submitted_total", "legendFormat": "Orders {{symbol}} {{side}} ({{status}})", "refId": "A" },
+            { "expr": "gnc_quant_loop_cycles_total", "legendFormat": "Loop Cycles ({{status}})", "refId": "B" }
+          ]
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: monitoring
+  labels:
+    app: grafana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana-oss:11.4.0
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_USER
+              value: "admin"
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: grafana-admin-credentials
+                  key: admin-password
+                  optional: true
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "true"
+            - name: GF_AUTH_ANONYMOUS_ORG_ROLE
+              value: "Viewer"
+            - name: GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+            - name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH
+              value: "/var/lib/grafana/dashboards/gnc-quant-ground-station.json"
+          volumeMounts:
+            - name: provisioning
+              mountPath: /etc/grafana/provisioning/datasources/datasource.yaml
+              subPath: datasource.yaml
+            - name: provisioning
+              mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml
+              subPath: dashboards.yaml
+            - name: dashboards
+              mountPath: /var/lib/grafana/dashboards
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              cpu: "250m"
+              memory: "384Mi"
+      volumes:
+        - name: provisioning
+          configMap:
+            name: grafana-provisioning
+        - name: dashboards
+          configMap:
+            name: grafana-dashboard-gnc-quant
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: monitoring
+  labels:
+    app: grafana
+spec:
+  type: LoadBalancer
+  selector:
+    app: grafana
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000

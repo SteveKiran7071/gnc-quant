@@ -1,0 +1,17 @@
+.git/
+.github/
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+data/
+tests/
+k8s/secret.yaml
+artifacts/*
+!artifacts/models/
+artifacts/models/*
+!artifacts/models/*.onnx
+!artifacts/models/*.meta.json
