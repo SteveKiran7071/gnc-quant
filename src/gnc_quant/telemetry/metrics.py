@@ -124,6 +124,49 @@ class TelemetryMetrics:
             "Unix timestamp of the most recent completed GNC loop heartbeat.",
             registry=self.registry,
         )
+        self.portfolio_long_exposure = Gauge(
+            "gnc_quant_portfolio_long_exposure",
+            "Total portfolio long weight exposure.",
+            registry=self.registry,
+        )
+        self.portfolio_short_exposure = Gauge(
+            "gnc_quant_portfolio_short_exposure",
+            "Total portfolio short weight exposure (positive magnitude).",
+            registry=self.registry,
+        )
+        self.portfolio_gross_exposure = Gauge(
+            "gnc_quant_portfolio_gross_exposure",
+            "Total portfolio gross weight exposure (long + short).",
+            registry=self.registry,
+        )
+        self.active_positions_count = Gauge(
+            "gnc_quant_active_positions_count",
+            "Number of active non-flat positions (long + short).",
+            ["side"],
+            registry=self.registry,
+        )
+        self.universe_monitored_symbols = Gauge(
+            "gnc_quant_universe_monitored_symbols",
+            "Number of screened symbols monitored in the current cycle.",
+            registry=self.registry,
+        )
+        self.model_version = Gauge(
+            "gnc_quant_model_version",
+            "Active promoted Champion model version from ModelRegistry.",
+            registry=self.registry,
+        )
+        self.ensemble_weight = Gauge(
+            "gnc_quant_ensemble_weight",
+            "Live online Hedge meta-controller weight per guidance expert.",
+            ["model"],
+            registry=self.registry,
+        )
+        self.ensemble_score = Gauge(
+            "gnc_quant_ensemble_score",
+            "Live EWMA realized directional utility score per guidance expert.",
+            ["model"],
+            registry=self.registry,
+        )
 
     def record_account(self, equity: float, cash: float) -> None:
         self.account_equity_usd.set(equity)
@@ -173,3 +216,27 @@ class TelemetryMetrics:
     def record_cycle(self, status: str = "ok") -> None:
         self.loop_cycles_total.labels(status=status).inc()
         self.last_heartbeat_timestamp.set(time.time())
+
+    def record_portfolio_exposure(
+        self,
+        long_exposure: float,
+        short_exposure: float,
+        n_longs: int,
+        n_shorts: int,
+        monitored_symbols: int,
+    ) -> None:
+        self.portfolio_long_exposure.set(long_exposure)
+        self.portfolio_short_exposure.set(short_exposure)
+        self.portfolio_gross_exposure.set(long_exposure + short_exposure)
+        self.active_positions_count.labels(side="long").set(float(n_longs))
+        self.active_positions_count.labels(side="short").set(float(n_shorts))
+        self.universe_monitored_symbols.set(float(monitored_symbols))
+
+    def record_model_version(self, version: int) -> None:
+        self.model_version.set(float(version))
+
+    def record_ensemble(self, weights: dict[str, float], scores: dict[str, float]) -> None:
+        for name, wt in weights.items():
+            self.ensemble_weight.labels(model=name).set(float(wt))
+        for name, sc in scores.items():
+            self.ensemble_score.labels(model=name).set(float(sc))

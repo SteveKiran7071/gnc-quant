@@ -226,8 +226,14 @@ def build_multi_asset_features(
     feature_config: FeatureConfig | None = None,
     cross_asset_config: CrossAssetConfig | None = None,
     timeframe: str = "1Hour",
+    anchor_symbols: tuple[str, ...] | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Build single-asset Kalman features for every symbol, then fuse cross-asset sensors."""
+    """Build single-asset Kalman features for every symbol, then fuse cross-asset sensors.
+
+    When ``anchor_symbols`` is provided (e.g. for an 80-symbol screened universe), each
+    symbol fuses against the available anchor sensors so alignment stays O(N) and stationary
+    even as the daily Top-N equity roster rotates.
+    """
     base_features: dict[str, pd.DataFrame] = {}
     for raw_sym, bars_df in bars_by_symbol.items():
         sym = raw_sym.strip().upper()
@@ -238,11 +244,19 @@ def build_multi_asset_features(
             timeframe=timeframe,
         )
 
+    if anchor_symbols is not None:
+        anchor_set = {s.strip().upper() for s in anchor_symbols}
+        peer_pool = {k: v for k, v in base_features.items() if k in anchor_set}
+        if not peer_pool:
+            peer_pool = base_features
+    else:
+        peer_pool = base_features
+
     fused: dict[str, pd.DataFrame] = {}
     for sym, feat_df in base_features.items():
         fused[sym] = build_cross_asset_features(
             target_features=feat_df,
-            peer_features_map=base_features,
+            peer_features_map=peer_pool,
             target_symbol=sym,
             config=cross_asset_config,
         )

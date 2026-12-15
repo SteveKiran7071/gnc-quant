@@ -3,7 +3,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
@@ -23,4 +24,4 @@ RUN uv sync --frozen --no-default-groups
 EXPOSE 8000
 
 ENTRYPOINT ["uv", "run", "--no-sync", "python", "-m", "gnc_quant"]
-CMD ["--strategy", "onnx", "--onnx-model", "/app/models/SPY_gnc_sequence.onnx", "--poll-seconds", "300"]
+CMD ["--full-universe", "--strategy", "ensemble", "--onnx-model", "/app/models/universal_gnc_sequence.onnx", "--lgbm-model", "/app/models/universal_gnc_lgbm.txt", "--model-version-file", "/app/models/champion_version.json", "--poll-seconds", "300"]

@@ -24,24 +24,47 @@ spec:
           image: gnc-quant:latest
           imagePullPolicy: Never
           args:
+            - "--full-universe"
+            - "--top-n-equities"
+            - "50"
             - "--strategy"
-            - "onnx"
+            - "ensemble"
             - "--onnx-model"
-            - "/app/models/SPY_gnc_sequence.onnx"
+            - "/app/models/universal_gnc_sequence.onnx"
+            - "--lgbm-model"
+            - "/app/models/universal_gnc_lgbm.txt"
+            - "--model-version-file"
+            - "/app/models/champion_version.json"
+            - "--ensemble-state"
+            - "/tmp/ensemble_state.json"
+            - "--max-longs"
+            - "6"
+            - "--max-shorts"
+            - "4"
+            - "--entry-threshold"
+            - "0.18"
+            - "--max-position-weight"
+            - "0.15"
+            - "--max-gross"
+            - "1.0"
+            - "--max-short-exposure"
+            - "0.40"
             - "--timeframe"
             - "1Hour"
             - "--poll-seconds"
             - "300"
             - "--ema-alpha"
-            - "0.15"
+            - "0.20"
             - "--deadband"
-            - "0.03"
+            - "0.025"
           ports:
             - name: metrics
               containerPort: 8000
           env:
             - name: TRADING_MODE
               value: "paper"
+            - name: TARGET_ANNUAL_VOL
+              value: "0.20"
           envFrom:
             - secretRef:
                 name: alpaca-paper-credentials
@@ -49,7 +72,7 @@ spec:
             httpGet:
               path: /healthz
               port: metrics
-            initialDelaySeconds: 15
+            initialDelaySeconds: 20
             periodSeconds: 30
           readinessProbe:
             httpGet:
@@ -60,7 +83,7 @@ spec:
           resources:
             requests:
               cpu: "100m"
-              memory: "128Mi"
+              memory: "160Mi"
             limits:
               cpu: "500m"
               memory: "512Mi"

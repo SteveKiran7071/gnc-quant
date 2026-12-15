@@ -118,3 +118,51 @@ class OnnxSequencePredictor:
         raw_preds = self.predict_raw(windows)
         signals = np.tanh(self.metadata.signal_gain * raw_preds / self.metadata.pred_scale)
         return np.clip(np.nan_to_num(signals, nan=0.0), -1.0, 1.0).astype(np.float64)
+
+
+class MultiSymbolOnnxPredictor:
+    """Routes each symbol to its dedicated exported ONNX artifact inside a model directory."""
+
+    def __init__(self, models_dir: str | Path, fallback_model: str | Path | None = None) -> None:
+        self.models_dir = Path(models_dir)
+        if not self.models_dir.exists():
+            raise FileNotFoundError(f"ONNX models directory not found: {self.models_dir}")
+
+        self._predictors: dict[str, OnnxSequencePredictor] = {}
+        for onnx_file in sorted(self.models_dir.glob("*_gnc_sequence.onnx")):
+            slug = onnx_file.name.removesuffix("_gnc_sequence.onnx").upper()
+            self._predictors[slug] = OnnxSequencePredictor(onnx_file)
+
+        if not self._predictors and fallback_model is None:
+            raise FileNotFoundError(f"No *_gnc_sequence.onnx artifacts found in {self.models_dir}")
+
+        self._fallback = (
+            OnnxSequencePredictor(fallback_model)
+            if fallback_model is not None
+            else next(iter(self._predictors.values()))
+        )
+
+    @property
+    def loaded_slugs(self) -> list[str]:
+        return sorted(self._predictors.keys())
+
+    def predictor_for(self, symbol: str) -> OnnxSequencePredictor:
+        slug = symbol.strip().upper().replace("/", "_").replace(" ", "_")
+        if slug in self._predictors:
+            return self._predictors[slug]
+        # Fall back to same asset-class peer model if symbol-specific model isn't present
+        if "/" in symbol and "BTC_USD" in self._predictors:
+            return self._predictors["BTC_USD"]
+        if "/" not in symbol and "SPY" in self._predictors:
+            return self._predictors["SPY"]
+        return self._fallback
+
+    def predict_signals(
+        self,
+        test_df: pd.DataFrame,
+        context_df: pd.DataFrame | None = None,
+    ) -> np.ndarray:
+        if test_df.empty:
+            return np.empty(0, dtype=np.float64)
+        sym = str(test_df["symbol"].iloc[0]) if "symbol" in test_df.columns else ""
+        return self.predictor_for(sym).predict_signals(test_df, context_df=context_df)

@@ -15,3 +15,5 @@ artifacts/*
 artifacts/models/*
 !artifacts/models/*.onnx
 !artifacts/models/*.meta.json
+!artifacts/models/*.txt
+!artifacts/models/champion_version.json

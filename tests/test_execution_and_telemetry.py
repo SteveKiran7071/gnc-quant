@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
 import pytest
 
 from gnc_quant.control import ControllerConfig
@@ -157,3 +161,104 @@ def test_loop_run_forever_respects_max_cycles() -> None:
     )
     cycles = loop.run_forever(telemetry_server=None, max_cycles=2, install_signal_handlers=False)
     assert cycles == 2
+
+
+def test_market_clock_gate_and_inflight_order_deduplication() -> None:
+    """Equities must skip when NYSE is closed or order is in flight; 24/7 crypto still trades."""
+    broker = SimulatedPaperBroker(initial_cash=100_000.0, equity_market_open=False)
+
+    # Market closed -> equity skipped, crypto executes
+    assert (
+        broker.rebalance_to_weight("SPY", target_weight=0.15, price=500.0, equity=100_000.0) is None
+    )
+    rec_btc = broker.rebalance_to_weight(
+        "BTC/USD", target_weight=0.10, price=50_000.0, equity=100_000.0
+    )
+    assert rec_btc is not None and rec_btc.side == "buy"
+
+    # Market open, but SPY already has an in-flight working order -> skipped (no stacking!)
+    broker.set_equity_market_open(True)
+    broker.set_open_working_symbols({"SPY"})
+    assert (
+        broker.rebalance_to_weight("SPY", target_weight=0.15, price=500.0, equity=100_000.0) is None
+    )
+
+    # Once working order clears, SPY executes cleanly
+    broker.set_open_working_symbols(set())
+    rec_spy = broker.rebalance_to_weight("SPY", target_weight=0.15, price=500.0, equity=100_000.0)
+    assert rec_spy is not None and rec_spy.side == "buy"
+
+
+def test_two_phase_loop_executes_exits_before_new_entries() -> None:
+    """Phase A exits/trims must execute strictly before Phase B new entries to free buying power."""
+    bars_a, _ = generate_synthetic_bars(symbol="AAPL", seed=1)
+    bars_z, _ = generate_synthetic_bars(symbol="MSFT", seed=2)
+
+    broker = SimulatedPaperBroker(initial_cash=100_000.0, equity_market_open=True)
+    # Pre-load an open MSFT position (alphabetically AFTER AAPL!) that should exit to flat
+    broker.rebalance_to_weight(
+        "MSFT", target_weight=0.20, price=float(bars_z["close"].iloc[199]), equity=100_000.0
+    )
+    broker.orders.clear()
+
+    class _RotatePredictor:
+        def predict_signals(
+            self, test_df: pd.DataFrame, context_df: pd.DataFrame | None = None
+        ) -> np.ndarray:
+            sym = str(test_df["symbol"].iloc[0])
+            # Buy AAPL (Phase B), Exit MSFT (Phase A)
+            return np.array([1.0 if sym == "AAPL" else 0.0], dtype=np.float64)
+
+    loop = PaperTradingLoop(
+        broker=broker,
+        batch_bar_provider=lambda syms: {
+            "AAPL": bars_a.iloc[:200].copy(),
+            "MSFT": bars_z.iloc[:200].copy(),
+        },
+        predictor=_RotatePredictor(),
+        loop_config=LoopConfig(symbols=("AAPL", "MSFT"), strategy_name="rotate_test"),
+        controller_config=ControllerConfig(
+            max_position_weight=0.20,
+            target_annual_vol=1.0,
+            vol_floor=1.0,
+            max_turnover_per_step=0.25,
+            min_rebalance_delta=0.01,
+            signal_ema_alpha=1.0,
+            allow_short=False,
+        ),
+    )
+    loop.run_once()
+
+    assert len(broker.orders) == 2
+    # MSFT sell (Phase A) MUST run BEFORE AAPL buy (Phase B), despite AAPL being listed first!
+    assert broker.orders[0].symbol == "MSFT"
+    assert broker.orders[0].side == "sell"
+    assert broker.orders[1].symbol == "AAPL"
+    assert broker.orders[1].side == "buy"
+
+
+def test_healthz_watchdog_reports_503_when_loop_stalls() -> None:
+    metrics = TelemetryMetrics()
+    server = TelemetryServer(
+        metrics=metrics,
+        host="127.0.0.1",
+        port=0,
+        mode="paper",
+        watchdog_timeout_seconds=0.05,
+    )
+    with server:
+        url = f"http://127.0.0.1:{server.bound_port}/healthz"
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["status"] == "ok"
+
+        time.sleep(0.08)
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(url, timeout=3)
+        assert exc_info.value.code == 503
+
+        # Refreshing heartbeat brings /healthz right back to 200 OK
+        server.mark_heartbeat()
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["status"] == "ok"
