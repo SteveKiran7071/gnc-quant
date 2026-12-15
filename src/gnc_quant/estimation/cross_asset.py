@@ -31,7 +31,16 @@ CROSS_ASSET_FEATURE_COLUMNS: tuple[str, ...] = (
     "xasset_corr_crypto",
     "xasset_rel_strength_z",
     "xasset_lead_lag_spread",
+    "xasset_bond_snr",
+    "xasset_gold_snr",
+    "xasset_usd_snr",
 )
+
+MACRO_ANCHOR_SYMBOL_MAP: dict[str, str] = {
+    "TLT": "xasset_bond_snr",
+    "GLD": "xasset_gold_snr",
+    "UUP": "xasset_usd_snr",
+}
 
 ALL_ML_FEATURE_COLUMNS: tuple[str, ...] = (*ML_FEATURE_COLUMNS, *CROSS_ASSET_FEATURE_COLUMNS)
 
@@ -125,12 +134,23 @@ def build_cross_asset_features(
     cr_ret1: list[np.ndarray] = []
     all_ret1: list[np.ndarray] = []
     all_ret5: list[np.ndarray] = []
+    macro_snrs: dict[str, np.ndarray] = {
+        col: np.zeros(n, dtype=np.float64) for col in MACRO_ANCHOR_SYMBOL_MAP.values()
+    }
 
     target_ts = out["timestamp"]
 
     for raw_peer_sym, peer_df in peer_features_map.items():
         peer_sym = raw_peer_sym.strip().upper()
-        if peer_sym == resolved_target or peer_df.empty:
+        if peer_df.empty:
+            continue
+
+        if peer_sym == resolved_target:
+            # Record own causal SNR if this symbol itself is a macro anchor (TLT/GLD/UUP)
+            macro_col = MACRO_ANCHOR_SYMBOL_MAP.get(peer_sym)
+            if macro_col is not None:
+                own_snr = out["kf_trend_snr"].to_numpy(dtype=np.float64)
+                macro_snrs[macro_col] = np.nan_to_num(own_snr, nan=0.0, posinf=0.0, neginf=0.0)
             continue
 
         aligned = _align_peer_causally(target_ts=target_ts, peer_df=peer_df)
@@ -138,6 +158,11 @@ def build_cross_asset_features(
         vol_z = aligned["vol_regime_z"].to_numpy(dtype=np.float64)
         r1 = aligned["log_ret_1"].to_numpy(dtype=np.float64)
         r5 = aligned["log_ret_5"].to_numpy(dtype=np.float64)
+
+        macro_col = MACRO_ANCHOR_SYMBOL_MAP.get(peer_sym)
+        if macro_col is not None:
+            macro_snrs[macro_col] = np.nan_to_num(snr, nan=0.0, posinf=0.0, neginf=0.0)
+            continue
 
         all_ret1.append(r1)
         all_ret5.append(r5)
@@ -217,6 +242,8 @@ def build_cross_asset_features(
     out["xasset_corr_crypto"] = corr_cr
     out["xasset_rel_strength_z"] = rel_strength_z.to_numpy(dtype=np.float64)
     out["xasset_lead_lag_spread"] = lead_lag_spread
+    for macro_col, arr in macro_snrs.items():
+        out[macro_col] = np.clip(arr, -8.0, 8.0)
     return out
 
 

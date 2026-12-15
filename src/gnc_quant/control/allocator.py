@@ -26,13 +26,49 @@ class AllocatorConfig(BaseModel):
         default=0.18,
         ge=0.0,
         le=1.0,
-        description="Minimum |signal| required to enter a Long or Short position; else Flat.",
+        description="Minimum |signal| required for US equities to enter Long/Short; else Flat.",
+    )
+    crypto_entry_threshold: float = Field(
+        default=0.26,
+        ge=0.0,
+        le=1.0,
+        description="Higher conviction threshold for 24/7 crypto to offset wider spreads/fees.",
     )
     max_position_weight: float = Field(default=0.15, gt=0.0, le=1.0)
     max_gross_exposure: float = Field(default=1.00, gt=0.0, le=2.0)
     max_short_exposure: float = Field(default=0.40, ge=0.0, le=1.0)
     target_annual_vol: float = Field(default=0.20, gt=0.0, le=2.0)
     vol_floor: float = Field(default=0.08, gt=0.0, le=1.0)
+    max_pair_correlation: float = Field(
+        default=0.78,
+        ge=0.0,
+        le=1.0,
+        description="Pairwise correlation threshold used to limit correlated sector clustering.",
+    )
+    max_correlated_peers: int = Field(
+        default=1,
+        ge=0,
+        le=10,
+        description="Max already-selected same-side peers allowed above max_pair_correlation.",
+    )
+    near_duplicate_correlation: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Hard ceiling preventing near-duplicate ETFs (e.g. SPY+IVV, VCIT+LQD).",
+    )
+    vol_stress_threshold_z: float = Field(
+        default=1.5,
+        ge=0.5,
+        le=5.0,
+        description="Cross-asset vol-regime z-score above which gross exposure throttles down.",
+    )
+    min_stress_gross_scale: float = Field(
+        default=0.50,
+        gt=0.0,
+        le=1.0,
+        description="Floor gross-exposure multiplier under extreme volatility stress.",
+    )
 
 
 @dataclass(frozen=True)
@@ -63,7 +99,76 @@ class CrossSectionalPortfolioAllocator:
     def __init__(self, config: AllocatorConfig | None = None) -> None:
         self.config = config or AllocatorConfig()
 
-    def allocate(self, candidates: list[AssetCandidate]) -> dict[str, AssetDecision]:
+    def _pair_corr(
+        self,
+        sym_a: str,
+        sym_b: str,
+        correlation_matrix: dict[tuple[str, str], float] | None,
+    ) -> float:
+        if not correlation_matrix or sym_a == sym_b:
+            return 0.0
+        val = correlation_matrix.get((sym_a, sym_b))
+        if val is None:
+            val = correlation_matrix.get((sym_b, sym_a), 0.0)
+        return float(val) if np.isfinite(val) else 0.0
+
+    def _select_diversified_top_k(
+        self,
+        pool: list[tuple[float, AssetCandidate, float]],
+        max_positions: int,
+        correlation_matrix: dict[tuple[str, str], float] | None,
+    ) -> tuple[
+        list[tuple[float, AssetCandidate, float]],
+        list[tuple[float, AssetCandidate, float, str]],
+    ]:
+        """Greedily pick up to ``max_positions`` while preventing correlated cluster overload."""
+        cfg = self.config
+        selected: list[tuple[float, AssetCandidate, float]] = []
+        rejected: list[tuple[float, AssetCandidate, float, str]] = []
+
+        for item in pool:
+            score, cand, eff_vol = item
+            if len(selected) >= max_positions:
+                rejected.append((score, cand, eff_vol, "below_top_k"))
+                continue
+
+            sym = cand.symbol.strip().upper()
+            if correlation_matrix:
+                corrs = [
+                    self._pair_corr(sym, sel_cand.symbol.strip().upper(), correlation_matrix)
+                    for _, sel_cand, _ in selected
+                ]
+                if any(c >= cfg.near_duplicate_correlation for c in corrs):
+                    rejected.append((score, cand, eff_vol, "correlation_diversification_cap"))
+                    continue
+                high_corr_count = sum(1 for c in corrs if c >= cfg.max_pair_correlation)
+                if high_corr_count > cfg.max_correlated_peers:
+                    rejected.append((score, cand, eff_vol, "correlation_diversification_cap"))
+                    continue
+
+            selected.append(item)
+
+        return selected, rejected
+
+    def effective_max_gross(self, market_vol_z: float | None = None) -> float:
+        """Compute dynamic gross-exposure cap with protective cash cushion in vol spikes."""
+        cfg = self.config
+        if market_vol_z is None or not np.isfinite(market_vol_z):
+            return cfg.max_gross_exposure
+        excess = float(market_vol_z) - cfg.vol_stress_threshold_z
+        if excess <= 0.0:
+            return cfg.max_gross_exposure
+        # Smooth linear throttle over +2.0 sigma above threshold down to min_stress_gross_scale
+        frac = min(excess / 2.0, 1.0)
+        mult = 1.0 - frac * (1.0 - cfg.min_stress_gross_scale)
+        return float(cfg.max_gross_exposure * mult)
+
+    def allocate(
+        self,
+        candidates: list[AssetCandidate],
+        correlation_matrix: dict[tuple[str, str], float] | None = None,
+        market_vol_z: float | None = None,
+    ) -> dict[str, AssetDecision]:
         """Rank all candidates and return bounded portfolio weights with Long/Flat/Short calls."""
         if not candidates:
             return {}
@@ -85,10 +190,16 @@ class CrossSectionalPortfolioAllocator:
                 cfg.vol_floor,
             )
             score = sig / eff_vol
+            is_crypto = "/" in sym
+            threshold = (
+                max(cfg.entry_threshold, cfg.crypto_entry_threshold)
+                if is_crypto
+                else cfg.entry_threshold
+            )
 
-            if sig >= cfg.entry_threshold:
+            if sig >= threshold:
                 long_pool.append((score, cand, eff_vol))
-            elif sig <= -cfg.entry_threshold:
+            elif sig <= -threshold:
                 if (
                     cand.is_shortable
                     and cfg.max_short_positions > 0
@@ -111,19 +222,21 @@ class CrossSectionalPortfolioAllocator:
                     raw_signal=sig,
                     risk_adjusted_score=score,
                     target_weight=0.0,
-                    reason="neutral_band",
+                    reason="neutral_band_crypto" if is_crypto else "neutral_band",
                 )
 
         # Rank long & short pools by risk-adjusted conviction
         long_pool.sort(key=lambda item: item[0], reverse=True)
         short_pool.sort(key=lambda item: item[0], reverse=True)
 
-        selected_longs = long_pool[: cfg.max_long_positions]
-        rejected_longs = long_pool[cfg.max_long_positions :]
-        selected_shorts = short_pool[: cfg.max_short_positions]
-        rejected_shorts = short_pool[cfg.max_short_positions :]
+        selected_longs, rejected_longs = self._select_diversified_top_k(
+            long_pool, cfg.max_long_positions, correlation_matrix
+        )
+        selected_shorts, rejected_shorts = self._select_diversified_top_k(
+            short_pool, cfg.max_short_positions, correlation_matrix
+        )
 
-        for score, cand, _ in rejected_longs:
+        for score, cand, _, rej_reason in rejected_longs:
             sym = cand.symbol.strip().upper()
             decisions[sym] = AssetDecision(
                 symbol=sym,
@@ -131,9 +244,9 @@ class CrossSectionalPortfolioAllocator:
                 raw_signal=float(cand.raw_signal),
                 risk_adjusted_score=score,
                 target_weight=0.0,
-                reason="below_top_k_long",
+                reason="below_top_k_long" if rej_reason == "below_top_k" else rej_reason,
             )
-        for abs_score, cand, _ in rejected_shorts:
+        for abs_score, cand, _, rej_reason in rejected_shorts:
             sym = cand.symbol.strip().upper()
             decisions[sym] = AssetDecision(
                 symbol=sym,
@@ -141,7 +254,7 @@ class CrossSectionalPortfolioAllocator:
                 raw_signal=float(cand.raw_signal),
                 risk_adjusted_score=-abs_score,
                 target_weight=0.0,
-                reason="below_top_k_short",
+                reason="below_top_k_short" if rej_reason == "below_top_k" else rej_reason,
             )
 
         # Compute initial vol-targeted weights capped by max_position_weight
@@ -167,13 +280,14 @@ class CrossSectionalPortfolioAllocator:
                 sym: (wt * scale, sig, sc) for sym, (wt, sig, sc) in short_weights.items()
             }
 
-        # Enforce hard portfolio gross exposure cap
+        # Enforce hard (and vol-stress-adjusted) portfolio gross exposure cap
+        eff_max_gross = self.effective_max_gross(market_vol_z=market_vol_z)
         total_gross = sum(abs(v[0]) for v in long_weights.values()) + sum(
             abs(v[0]) for v in short_weights.values()
         )
         gross_scale = (
-            cfg.max_gross_exposure / total_gross
-            if total_gross > cfg.max_gross_exposure and total_gross > 0.0
+            eff_max_gross / total_gross
+            if total_gross > eff_max_gross and total_gross > 0.0
             else 1.0
         )
 

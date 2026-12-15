@@ -46,7 +46,16 @@ class UniverseScreenerConfig(BaseModel):
     top_n_equities: int = Field(default=50, ge=5, le=500)
     include_all_crypto: bool = True
     min_equity_price: float = Field(default=5.0, ge=0.0)
-    anchor_symbols: tuple[str, ...] = ("SPY", "QQQ", "NVDA", "BTC/USD", "ETH/USD")
+    anchor_symbols: tuple[str, ...] = (
+        "SPY",
+        "QQQ",
+        "NVDA",
+        "TLT",
+        "GLD",
+        "UUP",
+        "BTC/USD",
+        "ETH/USD",
+    )
     snapshot_chunk_size: int = Field(default=1000, ge=50, le=2000)
     refresh_interval_hours: float = Field(default=6.0, ge=0.1)
 

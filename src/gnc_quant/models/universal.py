@@ -36,7 +36,16 @@ from gnc_quant.models.onnx_runtime import (
 )
 from gnc_quant.models.torch_sequence import GNCSequenceNet
 
-DEFAULT_ANCHORS: tuple[str, ...] = ("SPY", "QQQ", "NVDA", "BTC/USD", "ETH/USD")
+DEFAULT_ANCHORS: tuple[str, ...] = (
+    "SPY",
+    "QQQ",
+    "NVDA",
+    "TLT",
+    "GLD",
+    "UUP",
+    "BTC/USD",
+    "ETH/USD",
+)
 
 
 class UniversalTrainConfig(BaseModel):

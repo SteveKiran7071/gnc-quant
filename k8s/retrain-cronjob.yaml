@@ -1,0 +1,70 @@
+# Autonomous weekly Sunday 07:00 UTC (2:00 AM EST) Champion vs. Challenger retraining job on kiran.
+# Shares the gnc-quant-data PVC with the live trading pod: if Challenger beats Champion on the
+# untouched OOS lockbox, it writes promoted artifacts into /data/models where the live pod
+# hot-reloads them automatically without restarting, and sends an ntfy push scorecard.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gnc-quant-weekly-retrain
+  namespace: trading
+  labels:
+    app.kubernetes.io/part-of: gnc-quant
+spec:
+  schedule: "0 7 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 5400
+      template:
+        metadata:
+          labels:
+            app: gnc-quant-retrainer
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: retrainer
+              image: gnc-quant-trainer:latest
+              imagePullPolicy: Never
+              args:
+                - "--data-dir"
+                - "/data/raw"
+                - "--registry-dir"
+                - "/data/registry"
+                - "--live-models-dir"
+                - "/data/models"
+                - "--timeframe"
+                - "1Hour"
+                - "--top-n-equities"
+                - "50"
+                - "--refresh-days"
+                - "10"
+                - "--bootstrap-days"
+                - "365"
+                - "--epochs"
+                - "14"
+              env:
+                - name: TRADING_MODE
+                  value: "paper"
+              envFrom:
+                - secretRef:
+                    name: alpaca-paper-credentials
+                - secretRef:
+                    name: gnc-quant-alerts
+                    optional: true
+              volumeMounts:
+                - name: gnc-data
+                  mountPath: /data
+              resources:
+                requests:
+                  cpu: "500m"
+                  memory: "512Mi"
+                limits:
+                  cpu: "2000m"
+                  memory: "2560Mi"
+          volumes:
+            - name: gnc-data
+              persistentVolumeClaim:
+                claimName: gnc-quant-data

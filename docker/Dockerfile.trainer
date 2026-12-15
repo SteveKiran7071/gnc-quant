@@ -1,0 +1,26 @@
+# Autonomous weekly CPU retraining image for kiran k3s CronJob (includes CPU PyTorch + ONNX export).
+# Automatically uses CUDA if a compatible GPU is later added and exposed to k3s.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
+    OMP_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+WORKDIR /app
+
+COPY pyproject.toml uv.lock README.md ./
+COPY src ./src
+
+# Install core runtime + train group (CPU PyTorch on Linux x86_64 via pyproject.toml markers; excludes dev)
+RUN uv sync --frozen --no-dev --group train
+
+ENTRYPOINT ["uv", "run", "--no-sync", "python", "-m", "gnc_quant.mlops.retrain"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,8 @@ from alpaca.data.requests import CryptoBarsRequest, StockBarsRequest
 from gnc_quant.config import Settings
 from gnc_quant.data.schema import is_crypto_symbol, normalize_bars_df, parse_timeframe
 from gnc_quant.data.storage import ParquetBarStore
+
+logger = logging.getLogger(__name__)
 
 # Earliest reliable historical availability on Alpaca Market Data API
 DEFAULT_EQUITY_EARLIEST = datetime(2016, 1, 1, tzinfo=UTC)
@@ -29,11 +32,15 @@ class AlpacaHistoricalFetcher:
         secret_key: str | None = None,
         feed: DataFeed = DataFeed.IEX,
         adjustment: Adjustment = Adjustment.ALL,
+        hybrid_sip: bool = True,
+        sip_delay_minutes: int = 16,
     ) -> None:
         self._api_key = (api_key or "").strip()
         self._secret_key = (secret_key or "").strip()
         self.feed = feed
         self.adjustment = adjustment
+        self.hybrid_sip = hybrid_sip
+        self.sip_delay_minutes = max(16, int(sip_delay_minutes))
 
         self._stock_client: StockHistoricalDataClient | None = None
         self._crypto_client: CryptoHistoricalDataClient | None = None
@@ -44,6 +51,7 @@ class AlpacaHistoricalFetcher:
         settings: Settings,
         feed: DataFeed = DataFeed.IEX,
         adjustment: Adjustment = Adjustment.ALL,
+        hybrid_sip: bool = True,
     ) -> AlpacaHistoricalFetcher:
         """Construct a fetcher from typed application settings."""
         return cls(
@@ -51,6 +59,7 @@ class AlpacaHistoricalFetcher:
             secret_key=settings.alpaca_secret_key.get_secret_value(),
             feed=feed,
             adjustment=adjustment,
+            hybrid_sip=hybrid_sip,
         )
 
     def _get_stock_client(self) -> StockHistoricalDataClient:
@@ -77,6 +86,82 @@ class AlpacaHistoricalFetcher:
             else:
                 self._crypto_client = CryptoHistoricalDataClient()
         return self._crypto_client
+
+    def _fetch_stock_barset_hybrid(
+        self,
+        symbol_or_symbols: str | list[str],
+        timeframe,
+        start_dt: datetime,
+        end_dt: datetime,
+    ) -> list[pd.DataFrame]:
+        """Fetch consolidated SIP bars older than 16 min (free) + live IEX tail.
+
+        Falls back transparently to pure ``self.feed`` if SIP is unavailable.
+        """
+        client = self._get_stock_client()
+        if not self.hybrid_sip or self.feed != DataFeed.IEX:
+            req = StockBarsRequest(
+                symbol_or_symbols=symbol_or_symbols,
+                timeframe=timeframe,
+                start=start_dt,
+                end=end_dt,
+                feed=self.feed,
+                adjustment=self.adjustment,
+            )
+            df = client.get_stock_bars(req).df
+            return [df] if not df.empty else []
+
+        sip_cutoff = datetime.now(tz=UTC) - timedelta(minutes=self.sip_delay_minutes)
+        frames: list[pd.DataFrame] = []
+
+        # 1. Live IEX tail first (lower priority on timestamp overlap with keep='last')
+        if end_dt > sip_cutoff:
+            tail_start = max(start_dt, sip_cutoff - timedelta(hours=2))
+            try:
+                iex_req = StockBarsRequest(
+                    symbol_or_symbols=symbol_or_symbols,
+                    timeframe=timeframe,
+                    start=tail_start,
+                    end=end_dt,
+                    feed=DataFeed.IEX,
+                    adjustment=self.adjustment,
+                )
+                iex_df = client.get_stock_bars(iex_req).df
+                if not iex_df.empty:
+                    frames.append(iex_df)
+            except Exception as exc:
+                logger.warning("Hybrid IEX tail fetch failed (%s).", exc)
+
+        # 2. Full consolidated SIP history up to sip_cutoff (free on Alpaca!)
+        if start_dt < sip_cutoff:
+            sip_end = min(end_dt, sip_cutoff)
+            try:
+                sip_req = StockBarsRequest(
+                    symbol_or_symbols=symbol_or_symbols,
+                    timeframe=timeframe,
+                    start=start_dt,
+                    end=sip_end,
+                    feed=DataFeed.SIP,
+                    adjustment=self.adjustment,
+                )
+                sip_df = client.get_stock_bars(sip_req).df
+                if not sip_df.empty:
+                    frames.append(sip_df)
+            except Exception as exc:
+                logger.warning("Hybrid SIP fetch failed (%s); falling back to IEX.", exc)
+                fb_req = StockBarsRequest(
+                    symbol_or_symbols=symbol_or_symbols,
+                    timeframe=timeframe,
+                    start=start_dt,
+                    end=sip_end,
+                    feed=DataFeed.IEX,
+                    adjustment=self.adjustment,
+                )
+                fb_df = client.get_stock_bars(fb_req).df
+                if not fb_df.empty:
+                    frames.append(fb_df)
+
+        return frames
 
     def fetch_bars(
         self,
@@ -106,29 +191,34 @@ class AlpacaHistoricalFetcher:
                 end=end_dt,
             )
             barset = self._get_crypto_client().get_crypto_bars(request)
+            raw_frames = [barset.df] if not barset.df.empty else []
         else:
-            request = StockBarsRequest(
+            raw_frames = self._fetch_stock_barset_hybrid(
                 symbol_or_symbols=sym,
                 timeframe=tf,
-                start=start_dt,
-                end=end_dt,
-                feed=self.feed,
-                adjustment=self.adjustment,
+                start_dt=start_dt,
+                end_dt=end_dt,
             )
-            barset = self._get_stock_client().get_stock_bars(request)
 
-        raw_df = barset.df
-        if raw_df.empty:
+        if not raw_frames:
             return normalize_bars_df(pd.DataFrame(), symbol=sym)
 
-        if isinstance(raw_df.index, pd.MultiIndex):
-            if sym in raw_df.index.get_level_values(0):
-                raw_df = raw_df.xs(sym, level=0)
+        parts: list[pd.DataFrame] = []
+        for raw_df in raw_frames:
+            if raw_df.empty:
+                continue
+            if isinstance(raw_df.index, pd.MultiIndex):
+                if sym in raw_df.index.get_level_values(0):
+                    sub = raw_df.xs(sym, level=0)
+                else:
+                    sub = raw_df.reset_index(level=0, drop=True)
             else:
-                raw_df = raw_df.reset_index(level=0, drop=True)
+                sub = raw_df
+            parts.append(sub.reset_index())
 
-        raw_df = raw_df.reset_index()
-        return normalize_bars_df(raw_df, symbol=sym)
+        if not parts:
+            return normalize_bars_df(pd.DataFrame(), symbol=sym)
+        return normalize_bars_df(pd.concat(parts, ignore_index=True), symbol=sym)
 
     def fetch_max_history(
         self,
@@ -195,6 +285,8 @@ class AlpacaHistoricalFetcher:
 
         results: dict[str, pd.DataFrame] = {}
 
+        per_sym_parts: dict[str, list[pd.DataFrame]] = {}
+
         def _extract_barset(raw_df: pd.DataFrame, expected: list[str]) -> None:
             if raw_df.empty:
                 return
@@ -204,25 +296,19 @@ class AlpacaHistoricalFetcher:
                     if sym not in present:
                         continue
                     sub = raw_df.xs(sym, level=0).reset_index()
-                    clean = normalize_bars_df(sub, symbol=sym)
-                    if not clean.empty:
-                        results[sym] = clean
+                    per_sym_parts.setdefault(sym, []).append(sub)
             elif len(expected) == 1:
-                clean = normalize_bars_df(raw_df.reset_index(), symbol=expected[0])
-                if not clean.empty:
-                    results[expected[0]] = clean
+                per_sym_parts.setdefault(expected[0], []).append(raw_df.reset_index())
 
         for i in range(0, len(eq_syms), chunk_size):
             batch = eq_syms[i : i + chunk_size]
-            req = StockBarsRequest(
+            for raw_df in self._fetch_stock_barset_hybrid(
                 symbol_or_symbols=batch,
                 timeframe=tf,
-                start=start_dt,
-                end=end_dt,
-                feed=self.feed,
-                adjustment=self.adjustment,
-            )
-            _extract_barset(self._get_stock_client().get_stock_bars(req).df, batch)
+                start_dt=start_dt,
+                end_dt=end_dt,
+            ):
+                _extract_barset(raw_df, batch)
 
         for i in range(0, len(cr_syms), chunk_size):
             batch = cr_syms[i : i + chunk_size]
@@ -233,6 +319,11 @@ class AlpacaHistoricalFetcher:
                 end=end_dt,
             )
             _extract_barset(self._get_crypto_client().get_crypto_bars(req).df, batch)
+
+        for sym, parts in per_sym_parts.items():
+            clean = normalize_bars_df(pd.concat(parts, ignore_index=True), symbol=sym)
+            if not clean.empty:
+                results[sym] = clean
 
         return results
 

@@ -42,9 +42,11 @@ class Settings(BaseSettings):
     target_annual_vol: float = Field(default=0.15, gt=0.0, le=2.0)
     max_daily_drawdown: float = Field(default=0.03, gt=0.0, le=0.5)
 
-    # Telemetry ground station endpoint
+    # Telemetry ground station endpoint & optional ntfy mobile alerts
     metrics_host: str = "0.0.0.0"
     metrics_port: int = Field(default=8000, ge=1024, le=65535)
+    ntfy_topic: SecretStr = Field(default=SecretStr(""))
+    ntfy_server_url: str = "https://ntfy.sh"
 
     def risk_envelope(self) -> RiskEnvelopeConfig:
         """Build a RiskEnvelopeConfig from active runtime settings."""

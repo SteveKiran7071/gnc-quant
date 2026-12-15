@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +15,12 @@ import pandas as pd
 import pytest
 
 from gnc_quant.control import ControllerConfig
-from gnc_quant.data import generate_synthetic_bars
+from gnc_quant.data import (
+    AlpacaNewsSentimentSensor,
+    NewsSentimentConfig,
+    generate_synthetic_bars,
+    score_headline_text,
+)
 from gnc_quant.estimation import build_causal_features
 from gnc_quant.execution import (
     AlpacaPaperBroker,
@@ -28,7 +35,13 @@ from gnc_quant.models import (
     PyTorchSequenceStrategy,
     TorchSequenceConfig,
 )
-from gnc_quant.telemetry import TelemetryMetrics, TelemetryServer
+from gnc_quant.telemetry import (
+    NtfyConfig,
+    NtfyNotifier,
+    TelemetryMetrics,
+    TelemetryServer,
+    TradeAuditLogger,
+)
 
 
 def test_alpaca_paper_broker_rejects_live_mode_and_missing_keys() -> None:
@@ -262,3 +275,147 @@ def test_healthz_watchdog_reports_503_when_loop_stalls() -> None:
         with urllib.request.urlopen(url, timeout=3) as resp:
             assert resp.status == 200
             assert json.loads(resp.read().decode("utf-8"))["status"] == "ok"
+
+
+def test_ntfy_notifier_posts_headers_and_deduplicates_and_audit_logs_jsonl(
+    tmp_path: Path,
+) -> None:
+    received: list[tuple[str, str, str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8")
+            received.append(
+                (
+                    self.path,
+                    str(self.headers.get("Title", "")),
+                    str(self.headers.get("Priority", "")),
+                    body,
+                )
+            )
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    httpd = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = int(httpd.server_address[1])
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Disabled notifier is a clean no-op
+        disabled = NtfyNotifier(NtfyConfig(topic=""))
+        assert not disabled.enabled
+        assert disabled.send("Ignored", "msg") is False
+
+        notifier = NtfyNotifier(
+            NtfyConfig(
+                topic="gnc-test-topic",
+                server_url=f"http://127.0.0.1:{port}",
+                min_interval_seconds=60.0,
+            )
+        )
+        assert notifier.notify_kill_switch(equity=95_000.0, drawdown_pct=-3.5) is True
+        # Second call within cooldown is suppressed so phone isn't spammed
+        assert notifier.notify_kill_switch(equity=94_900.0, drawdown_pct=-3.6) is False
+        assert len(received) == 1
+        assert received[0][0] == "/gnc-test-topic"
+        assert "KILL SWITCH" in received[0][1]
+        assert received[0][2] == "urgent"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    audit_path = tmp_path / "state" / "trade_audit.jsonl"
+    audit = TradeAuditLogger(audit_path)
+    audit.log_order(
+        symbol="SPY",
+        side="buy",
+        qty=10.0,
+        notional_usd=5000.0,
+        price=500.0,
+        order_class="oto",
+        status="filled",
+        reason="rebalance",
+        target_weight=0.15,
+        raw_signal=0.45,
+        stop_loss_price=480.0,
+    )
+    audit.log_cycle(
+        equity=100_000.0,
+        cash=95_000.0,
+        equity_market_open=True,
+        monitored=83,
+        long_exposure=0.15,
+        short_exposure=0.0,
+        gross_exposure=0.15,
+        market_vol_z=0.5,
+        orders_submitted=1,
+        kill_switch_active=False,
+        ensemble_weights={"kalman_control": 0.15, "universal_lgbm": 0.45, "universal_onnx": 0.40},
+    )
+    lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 2
+    assert lines[0]["event"] == "order"
+    assert lines[0]["symbol"] == "SPY"
+    assert lines[1]["event"] == "cycle"
+    assert lines[1]["orders_submitted"] == 1
+
+
+def test_news_sentiment_scoring_and_live_champion_hot_reload() -> None:
+    bull = score_headline_text("NVIDIA beats earnings, raises strong growth guidance, shares surge")
+    bear = score_headline_text("Company misses profit targets amid fraud probe and layoffs crash")
+    neutral = score_headline_text("Quarterly board meeting scheduled for Tuesday afternoon")
+    assert bull > 0.3
+    assert bear < -0.3
+    assert neutral == 0.0
+
+    sensor = AlpacaNewsSentimentSensor(
+        api_key="dummy",
+        secret_key="dummy",
+        config=NewsSentimentConfig(max_tilt=0.10),
+    )
+    assert sensor.apply_tilt(0.50, 1.0) == pytest.approx(0.60)
+    assert sensor.apply_tilt(0.95, 1.0) == pytest.approx(1.0)
+    assert sensor.apply_tilt(-0.95, -1.0) == pytest.approx(-1.0)
+
+    bars, _ = generate_synthetic_bars(symbol="SPY", seed=303)
+    broker = SimulatedPaperBroker(initial_cash=100_000.0)
+
+    class _ConstPredictor:
+        def __init__(self, val: float) -> None:
+            self.val = val
+
+        def predict_signals(
+            self, test_df: pd.DataFrame, context_df: pd.DataFrame | None = None
+        ) -> np.ndarray:
+            return np.full(len(test_df), self.val, dtype=np.float64)
+
+    reloaded_once = [False]
+
+    def _reload_hook():
+        if not reloaded_once[0]:
+            return None
+        return _ConstPredictor(0.80)
+
+    loop = PaperTradingLoop(
+        broker=broker,
+        bar_provider=lambda _sym: bars.iloc[:200].copy(),
+        predictor=_ConstPredictor(0.10),
+        sentiment_provider=lambda _syms: {"SPY": 1.0},
+        news_max_tilt=0.10,
+        model_reload_hook=_reload_hook,
+        loop_config=LoopConfig(symbols=("SPY",), strategy_name="hot_reload_test"),
+        controller_config=ControllerConfig(signal_ema_alpha=1.0),
+    )
+
+    res1 = loop.run_once()
+    # Cycle 1: base 0.10 + bounded news tilt (+0.10) = 0.20
+    assert res1[0].raw_signal == pytest.approx(0.20)
+
+    # Simulate weekly CronJob promoting new Champion v4 -> hot-reload on cycle 2!
+    reloaded_once[0] = True
+    res2 = loop.run_once()
+    assert res2[0].raw_signal == pytest.approx(0.90)

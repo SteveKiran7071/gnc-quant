@@ -1,6 +1,11 @@
 """Market data ingestion, full-universe screening, Parquet storage, and synthetic data."""
 
 from gnc_quant.data.alpaca_fetcher import AlpacaHistoricalFetcher
+from gnc_quant.data.news import (
+    AlpacaNewsSentimentSensor,
+    NewsSentimentConfig,
+    score_headline_text,
+)
 from gnc_quant.data.schema import (
     CANONICAL_COLUMNS,
     AssetClass,
@@ -23,10 +28,12 @@ from gnc_quant.data.universe import (
 
 __all__ = [
     "AlpacaHistoricalFetcher",
+    "AlpacaNewsSentimentSensor",
     "AlpacaUniverseScreener",
     "AssetClass",
     "CANONICAL_COLUMNS",
     "DEFAULT_REGIMES",
+    "NewsSentimentConfig",
     "ParquetBarStore",
     "STABLECOIN_PAIRS",
     "ScreenedUniverse",
@@ -37,6 +44,7 @@ __all__ = [
     "is_crypto_symbol",
     "normalize_bars_df",
     "parse_timeframe",
+    "score_headline_text",
     "symbol_to_slug",
     "timeframe_to_seconds",
     "validate_bars_df",

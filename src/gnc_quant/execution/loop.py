@@ -26,11 +26,20 @@ from gnc_quant.data import ScreenedUniverse, is_crypto_symbol
 from gnc_quant.estimation import KalmanConfig, build_multi_asset_features
 from gnc_quant.execution.broker import OrderReceipt, PaperBroker, SimulatedPaperBroker
 from gnc_quant.models.ensemble import AdaptiveEnsemblePredictor
-from gnc_quant.telemetry import TelemetryMetrics, TelemetryServer
+from gnc_quant.telemetry import NtfyNotifier, TelemetryMetrics, TelemetryServer, TradeAuditLogger
 
 logger = logging.getLogger(__name__)
 
-ANCHOR_SENSORS: tuple[str, ...] = ("SPY", "QQQ", "NVDA", "BTC/USD", "ETH/USD")
+ANCHOR_SENSORS: tuple[str, ...] = (
+    "SPY",
+    "QQQ",
+    "NVDA",
+    "TLT",
+    "GLD",
+    "UUP",
+    "BTC/USD",
+    "ETH/USD",
+)
 
 
 class SignalPredictor(Protocol):
@@ -83,6 +92,11 @@ class PaperTradingLoop:
         batch_bar_provider: Callable[[tuple[str, ...]], dict[str, pd.DataFrame]] | None = None,
         universe_provider: Callable[[], ScreenedUniverse] | None = None,
         allocator: CrossSectionalPortfolioAllocator | None = None,
+        notifier: NtfyNotifier | None = None,
+        audit_logger: TradeAuditLogger | None = None,
+        sentiment_provider: Callable[[tuple[str, ...]], dict[str, float]] | None = None,
+        news_max_tilt: float = 0.10,
+        model_reload_hook: Callable[[], SignalPredictor | None] | None = None,
     ) -> None:
         if bar_provider is None and batch_bar_provider is None:
             raise ValueError("Provide either bar_provider or batch_bar_provider.")
@@ -96,6 +110,11 @@ class PaperTradingLoop:
         self.allocator = allocator
         self.predictor = predictor
         self.metrics = metrics or TelemetryMetrics()
+        self.notifier = notifier
+        self.audit_logger = audit_logger
+        self.sentiment_provider = sentiment_provider
+        self.news_max_tilt = max(0.0, min(0.35, float(news_max_tilt)))
+        self.model_reload_hook = model_reload_hook
         self.config = loop_config or LoopConfig()
         self.controller_config = controller_config or ControllerConfig()
         self.kalman_config = kalman_config or KalmanConfig()
@@ -147,6 +166,17 @@ class PaperTradingLoop:
 
     def run_once(self) -> list[SymbolCycleResult]:
         """Execute one full closed-loop GNC pass across the active or full-screened universe."""
+        # 0. Optional live Champion hot-reload (e.g., promoted by weekly k3s retraining CronJob)
+        if self.model_reload_hook is not None:
+            try:
+                updated_predictor = self.model_reload_hook()
+                if updated_predictor is not None:
+                    self.predictor = updated_predictor
+                    if isinstance(self.predictor, AdaptiveEnsemblePredictor):
+                        self.metrics.record_ensemble(self.predictor.weights, self.predictor.scores)
+            except Exception:
+                logger.exception("Live Champion hot-reload check failed; keeping active model.")
+
         cycle_results: list[SymbolCycleResult] = []
         had_error = False
 
@@ -204,7 +234,14 @@ class PaperTradingLoop:
             self.predictor.update_with_realized_outcomes(latest_px, latest_vol)
             self.metrics.record_ensemble(self.predictor.weights, self.predictor.scores)
 
-        # 2. Guidance: score every symbol and apply causal low-pass command smoothing
+        # 2. Guidance: score every symbol, apply optional bounded news tilt & low-pass filter
+        sentiment_scores: dict[str, float] = {}
+        if self.sentiment_provider is not None and self.news_max_tilt > 0.0:
+            try:
+                sentiment_scores = self.sentiment_provider(tuple(bars_by_symbol.keys()))
+            except Exception:
+                logger.exception("News sentiment fetch failed; continuing with neutral sentiment.")
+
         scored: dict[str, tuple[pd.Series, float, float, float, float, pd.Timestamp]] = {}
         for sym, bars_df in bars_by_symbol.items():
             if sym not in fused_features or fused_features[sym].empty:
@@ -224,6 +261,10 @@ class PaperTradingLoop:
                 sigs = self.predictor.predict_signals(test_slice, context_df=ctx_slice)
                 inf_ms = (time.perf_counter() - t0) * 1000.0
                 raw_signal = float(sigs[-1]) if len(sigs) > 0 else 0.0
+                sent_val = sentiment_scores.get(sym, 0.0)
+                if abs(sent_val) > 1e-9:
+                    tilt = max(-1.0, min(1.0, float(sent_val))) * self.news_max_tilt
+                    raw_signal = float(max(-1.0, min(1.0, raw_signal + tilt)))
                 self.metrics.inference_latency_ms.labels(
                     strategy=self.config.strategy_name
                 ).observe(inf_ms)
@@ -236,11 +277,13 @@ class PaperTradingLoop:
 
         # 3. Portfolio-Level Automated Long / Flat / Short Allocation (when allocator is enabled)
         alloc_decisions = None
+        market_vol_z = self._estimate_market_vol_z(fused_features)
         if self.allocator is not None:
             min_short_eq = getattr(
                 getattr(self.broker, "safety", None), "min_short_equity_usd", 2_000.0
             )
             margin_short_ok = acct.equity >= float(min_short_eq)
+            corr_map = self._compute_return_correlations(fused_features, list(scored.keys()))
             candidates = [
                 AssetCandidate(
                     symbol=sym,
@@ -252,7 +295,11 @@ class PaperTradingLoop:
                 )
                 for sym, (row, _px, _raw, filt_sig, _ms, _ts) in scored.items()
             ]
-            alloc_decisions = self.allocator.allocate(candidates)
+            alloc_decisions = self.allocator.allocate(
+                candidates,
+                correlation_matrix=corr_map,
+                market_vol_z=market_vol_z,
+            )
 
         # 4. Compute Control Actions first, then execute in TWO PHASES:
         #    Phase A (risk-reducing: exits, flips, trims) -> frees buying power first
@@ -267,6 +314,9 @@ class PaperTradingLoop:
         n_longs = 0
         n_shorts = 0
         orders_sent = 0
+        order_alert_lines: list[str] = []
+        any_kill_switch = False
+        worst_daily_dd = 0.0
         anchor_set = set(ANCHOR_SENSORS)
 
         planned: list[
@@ -467,6 +517,29 @@ class PaperTradingLoop:
                                 order_class=receipt.order_class,
                                 status=receipt.status,
                             )
+                            order_alert_lines.append(
+                                f"{sym}: {receipt.side.upper()} {receipt.qty:g} "
+                                f"(${receipt.notional_usd:,.0f}, {receipt.order_class})"
+                            )
+                            if self.audit_logger is not None:
+                                self.audit_logger.log_order(
+                                    symbol=sym,
+                                    side=receipt.side,
+                                    qty=receipt.qty,
+                                    notional_usd=receipt.notional_usd,
+                                    price=latest_price,
+                                    order_class=receipt.order_class,
+                                    status=receipt.status,
+                                    reason=receipt.reason,
+                                    target_weight=action.target_weight,
+                                    raw_signal=raw_signal,
+                                    stop_loss_price=receipt.stop_loss_price,
+                                    order_id=receipt.order_id,
+                                )
+
+                if action.kill_switch_active:
+                    any_kill_switch = True
+                    worst_daily_dd = min(worst_daily_dd, action.daily_drawdown)
 
                 is_telemetry_symbol = (
                     len(scored) <= 10
@@ -549,13 +622,46 @@ class PaperTradingLoop:
         )
         self.metrics.record_cycle(status="error" if had_error else "ok")
         ens_info = ""
+        ens_weights: dict[str, float] | None = None
         if isinstance(self.predictor, AdaptiveEnsemblePredictor):
-            w_str = ", ".join(f"{k}={v:.2f}" for k, v in self.predictor.weights.items())
+            ens_weights = self.predictor.weights
+            w_str = ", ".join(f"{k}={v:.2f}" for k, v in ens_weights.items())
             ens_info = f" | ensemble=[{w_str}]"
+
+        if self.audit_logger is not None:
+            self.audit_logger.log_cycle(
+                equity=acct_after.equity,
+                cash=acct_after.cash,
+                equity_market_open=equity_market_open,
+                monitored=len(scored),
+                long_exposure=long_exp,
+                short_exposure=short_exp,
+                gross_exposure=long_exp + short_exp,
+                market_vol_z=market_vol_z,
+                orders_submitted=orders_sent,
+                kill_switch_active=any_kill_switch,
+                ensemble_weights=ens_weights,
+            )
+
+        if self.notifier is not None:
+            if any_kill_switch:
+                self.notifier.notify_kill_switch(
+                    equity=acct_after.equity,
+                    drawdown_pct=worst_daily_dd * 100.0,
+                )
+            elif order_alert_lines:
+                self.notifier.notify_rebalance(
+                    order_summaries=order_alert_lines,
+                    equity=acct_after.equity,
+                    gross_exposure=long_exp + short_exp,
+                    market_vol_z=market_vol_z,
+                )
+
         logger.info(
-            "Cycle complete | eq_mkt=%s | equity=$%.2f cash=$%.2f | monitored=%d | "
+            "Cycle complete | eq_mkt=%s | vol_z=%+.2f | equity=$%.2f cash=$%.2f | monitored=%d | "
             "longs=%d (+%.1f%%) shorts=%d (-%.1f%%) gross=%.1f%% | orders=%d%s",
             "OPEN" if equity_market_open else "CLOSED",
+            market_vol_z,
             acct_after.equity,
             acct_after.cash,
             len(scored),
@@ -568,6 +674,57 @@ class PaperTradingLoop:
             ens_info,
         )
         return cycle_results
+
+    @staticmethod
+    def _estimate_market_vol_z(fused_features: dict[str, pd.DataFrame]) -> float:
+        """Compute causal aggregate cross-asset volatility stress z-score from anchor sensors."""
+        vals: list[float] = []
+        for sym in ANCHOR_SENSORS:
+            df = fused_features.get(sym)
+            if df is not None and not df.empty and "vol_regime_z" in df.columns:
+                v = float(df["vol_regime_z"].iloc[-1])
+                if np.isfinite(v):
+                    vals.append(v)
+        if not vals:
+            for df in fused_features.values():
+                if not df.empty and "vol_regime_z" in df.columns:
+                    v = float(df["vol_regime_z"].iloc[-1])
+                    if np.isfinite(v):
+                        vals.append(v)
+        return float(np.mean(vals)) if vals else 0.0
+
+    @staticmethod
+    def _compute_return_correlations(
+        fused_features: dict[str, pd.DataFrame],
+        symbols: list[str],
+        window: int = 48,
+    ) -> dict[tuple[str, str], float]:
+        """Compute strictly causal trailing pairwise return correlations across scored symbols."""
+        if len(symbols) < 2:
+            return {}
+        series_map: dict[str, pd.Series] = {}
+        for sym in symbols:
+            df = fused_features.get(sym)
+            if df is None or len(df) < 12 or "log_ret_1" not in df.columns:
+                continue
+            tail = df.iloc[-window:]
+            ts = pd.to_datetime(tail["timestamp"], utc=True)
+            s = pd.Series(tail["log_ret_1"].to_numpy(dtype=np.float64), index=ts)
+            s = s[~s.index.duplicated(keep="last")]
+            series_map[sym] = s
+
+        if len(series_map) < 2:
+            return {}
+        ret_df = pd.DataFrame(series_map)
+        corr_df = ret_df.corr(min_periods=12)
+        out: dict[tuple[str, str], float] = {}
+        cols = list(corr_df.columns)
+        for i in range(len(cols)):
+            for j in range(i + 1, len(cols)):
+                val = corr_df.iloc[i, j]
+                if pd.notna(val) and np.isfinite(val):
+                    out[(cols[i], cols[j])] = float(val)
+        return out
 
     def run_forever(
         self,
@@ -592,8 +749,10 @@ class PaperTradingLoop:
                         telemetry_server.mark_heartbeat()
                     cycles += 1
                     wait_sec = self.config.poll_interval_seconds
-                except Exception:
+                except Exception as exc:
                     logger.exception("Transient error during GNC cycle; backing off before retry.")
+                    if self.notifier is not None:
+                        self.notifier.notify_error("GNC Loop Cycle", f"{type(exc).__name__}: {exc}")
                     wait_sec = min(60.0, self.config.poll_interval_seconds)
 
                 if max_cycles is not None and cycles >= max_cycles:

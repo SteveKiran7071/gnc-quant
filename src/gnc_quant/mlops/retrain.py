@@ -43,6 +43,7 @@ from gnc_quant.models.universal import (
     UniversalTrainConfig,
     train_universal_onnx_model,
 )
+from gnc_quant.telemetry import NtfyConfig, NtfyNotifier
 
 
 class _LockboxPredictor(Protocol):
@@ -148,6 +149,7 @@ def _load_or_refresh_universe_bars(
     data_dir: Path,
     timeframe: str,
     refresh_days: int,
+    bootstrap_days: int,
     skip_fetch: bool,
     top_n_equities: int,
 ) -> dict[str, pd.DataFrame]:
@@ -161,17 +163,42 @@ def _load_or_refresh_universe_bars(
         universe = screener.scan()
         fetcher = AlpacaHistoricalFetcher.from_settings(settings)
         end_dt = datetime.now(tz=UTC)
-        start_dt = end_dt - timedelta(days=refresh_days)
-        batch_map = fetcher.fetch_bars_batch(
-            symbols=universe.all_symbols,
-            timeframe=timeframe,
-            start=start_dt,
-            end=end_dt,
-            chunk_size=20,
-        )
-        for sym, part in batch_map.items():
-            if not part.empty:
-                store.upsert(part, symbol=sym, timeframe=timeframe)
+
+        cached_names = {p.name for p in store.list_cached()}
+        missing_syms: list[str] = []
+        existing_syms: list[str] = []
+        for sym in universe.all_symbols:
+            slug = sym.strip().upper().replace("/", "_")
+            if f"{slug}_{timeframe}.parquet" in cached_names:
+                existing_syms.append(sym)
+            else:
+                missing_syms.append(sym)
+
+        if missing_syms and bootstrap_days > 0:
+            boot_start = end_dt - timedelta(days=bootstrap_days)
+            boot_map = fetcher.fetch_bars_batch(
+                symbols=missing_syms,
+                timeframe=timeframe,
+                start=boot_start,
+                end=end_dt,
+                chunk_size=15,
+            )
+            for sym, part in boot_map.items():
+                if not part.empty:
+                    store.upsert(part, symbol=sym, timeframe=timeframe)
+
+        if existing_syms:
+            start_dt = end_dt - timedelta(days=refresh_days)
+            batch_map = fetcher.fetch_bars_batch(
+                symbols=existing_syms,
+                timeframe=timeframe,
+                start=start_dt,
+                end=end_dt,
+                chunk_size=20,
+            )
+            for sym, part in batch_map.items():
+                if not part.empty:
+                    store.upsert(part, symbol=sym, timeframe=timeframe)
 
     bars_by_sym: dict[str, pd.DataFrame] = {}
     tf_suffix = f"_{timeframe}.parquet"
@@ -203,6 +230,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Incremental days of fresh Alpaca bars to upsert before retraining (default: 7).",
     )
     parser.add_argument(
+        "--bootstrap-days",
+        type=int,
+        default=365,
+        help="History window fetched for any uncached symbols on first run (default: 365).",
+    )
+    parser.add_argument(
         "--skip-fetch",
         action="store_true",
         help="Skip live Alpaca refresh and train directly on cached Parquet files.",
@@ -216,12 +249,13 @@ def main(argv: list[str] | None = None) -> int:
         data_dir=args.data_dir,
         timeframe=args.timeframe,
         refresh_days=args.refresh_days,
+        bootstrap_days=args.bootstrap_days,
         skip_fetch=args.skip_fetch,
         top_n_equities=args.top_n_equities,
     )
     print(f"   Loaded {len(bars_by_sym)} cached symbols.", flush=True)
 
-    print("2. Building 27-feature cross-asset tensors...", flush=True)
+    print("2. Building 30-feature cross-asset + macro tensors...", flush=True)
     fused = build_multi_asset_features(
         bars_by_symbol=bars_by_sym,
         timeframe=args.timeframe,
@@ -238,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     staged_lgbm = staging_dir / "universal_gnc_lgbm.txt"
 
     print(
-        f"3. Training Challenger v{version} (Universal ONNX on RTX 3050 + Universal LightGBM)...",
+        f"3. Training Challenger v{version} (Universal ONNX + Universal LightGBM)...",
         flush=True,
     )
     onnx_summary = train_universal_onnx_model(
@@ -348,6 +382,22 @@ def main(argv: list[str] | None = None) -> int:
     print("\n=== Champion vs. Challenger Gate Decision ===", flush=True)
     print(f"Decision : {final_card.decision_reason}", flush=True)
     print(f"Scorecard: {final_card.model_dump_json(indent=2)}", flush=True)
+
+    retrain_settings = Settings()
+    if retrain_settings.ntfy_topic.get_secret_value().strip():
+        notifier = NtfyNotifier(
+            NtfyConfig(
+                topic=retrain_settings.ntfy_topic.get_secret_value(),
+                server_url=retrain_settings.ntfy_server_url,
+            )
+        )
+        notifier.notify_promotion(
+            promoted=promoted,
+            version=version,
+            oos_sharpe=challenger_lockbox["oos_sharpe"],
+            oos_max_dd=challenger_lockbox["oos_max_dd"],
+            reason=final_card.decision_reason,
+        )
     return 0
 
 

@@ -7,6 +7,8 @@ metadata:
     app: gnc-quant-trader
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: gnc-quant-trader
@@ -35,14 +37,25 @@ spec:
             - "/app/models/universal_gnc_lgbm.txt"
             - "--model-version-file"
             - "/app/models/champion_version.json"
+            - "--shared-models-dir"
+            - "/data/models"
             - "--ensemble-state"
-            - "/tmp/ensemble_state.json"
+            - "/data/state/ensemble_state.json"
+            - "--audit-log"
+            - "/data/state/trade_audit.jsonl"
             - "--max-longs"
             - "6"
             - "--max-shorts"
             - "4"
             - "--entry-threshold"
             - "0.18"
+            - "--crypto-entry-threshold"
+            - "0.26"
+            - "--max-pair-corr"
+            - "0.78"
+            - "--news-sentiment"
+            - "--news-max-tilt"
+            - "0.10"
             - "--max-position-weight"
             - "0.15"
             - "--max-gross"
@@ -68,6 +81,12 @@ spec:
           envFrom:
             - secretRef:
                 name: alpaca-paper-credentials
+            - secretRef:
+                name: gnc-quant-alerts
+                optional: true
+          volumeMounts:
+            - name: gnc-data
+              mountPath: /data
           livenessProbe:
             httpGet:
               path: /healthz
@@ -87,3 +106,7 @@ spec:
             limits:
               cpu: "500m"
               memory: "512Mi"
+      volumes:
+        - name: gnc-data
+          persistentVolumeClaim:
+            claimName: gnc-quant-data

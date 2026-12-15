@@ -194,3 +194,89 @@ def test_small_account_100_usd_uses_fractional_fallback_and_blocks_shorts() -> N
     assert rec_close is not None
     assert rec_close.reason == "flatten_to_cash"
     assert broker.get_position("SPY") is None
+
+
+def test_allocator_correlation_guard_crypto_threshold_and_vol_cash_cushion() -> None:
+    cfg = AllocatorConfig(
+        max_long_positions=4,
+        max_short_positions=0,
+        entry_threshold=0.18,
+        crypto_entry_threshold=0.26,
+        max_position_weight=0.25,
+        max_gross_exposure=1.00,
+        target_annual_vol=0.25,
+        max_pair_correlation=0.78,
+        max_correlated_peers=1,
+        near_duplicate_correlation=0.90,
+        vol_stress_threshold_z=1.5,
+        min_stress_gross_scale=0.50,
+    )
+    alloc = CrossSectionalPortfolioAllocator(cfg)
+    candidates = [
+        AssetCandidate("VCIT", raw_signal=0.60, annual_vol=0.15, is_shortable=True),
+        AssetCandidate("LQD", raw_signal=0.58, annual_vol=0.15, is_shortable=True),
+        AssetCandidate("HYG", raw_signal=0.55, annual_vol=0.15, is_shortable=True),
+        AssetCandidate("TLT", raw_signal=0.52, annual_vol=0.15, is_shortable=True),
+        AssetCandidate("GLD", raw_signal=0.45, annual_vol=0.15, is_shortable=True),
+        AssetCandidate("BTC/USD", raw_signal=0.22, annual_vol=0.50, is_shortable=False),
+        AssetCandidate("ETH/USD", raw_signal=0.35, annual_vol=0.50, is_shortable=False),
+    ]
+    corr = {
+        ("VCIT", "LQD"): 0.94,  # near-duplicate -> LQD must be blocked
+        ("VCIT", "HYG"): 0.82,  # 1 correlated peer allowed
+        ("VCIT", "TLT"): 0.84,  # 2nd correlated peer -> TLT blocked by cluster cap
+        ("HYG", "TLT"): 0.80,
+        ("VCIT", "GLD"): 0.15,
+    }
+
+    decisions = alloc.allocate(candidates, correlation_matrix=corr, market_vol_z=3.5)
+
+    # Near-duplicate LQD and 3rd correlated bond TLT are rejected; uncorrelated GLD gets in
+    assert decisions["VCIT"].direction == "long"
+    assert decisions["LQD"].direction == "flat"
+    assert decisions["LQD"].reason == "correlation_diversification_cap"
+    assert decisions["HYG"].direction == "long"
+    assert decisions["TLT"].direction == "flat"
+    assert decisions["TLT"].reason == "correlation_diversification_cap"
+    assert decisions["GLD"].direction == "long"
+
+    # Cost-aware crypto threshold blocks weak BTC (0.22 < 0.26) while allowing strong ETH (0.35)
+    assert decisions["BTC/USD"].direction == "flat"
+    assert decisions["BTC/USD"].reason == "neutral_band_crypto"
+    assert decisions["ETH/USD"].direction == "long"
+
+    # Extreme volatility stress (market_vol_z=3.5) throttles max gross from 1.00 -> 0.50
+    gross = sum(abs(d.target_weight) for d in decisions.values())
+    assert gross <= 0.50 + 1e-9
+
+
+def test_macro_cross_asset_sensors_are_populated_and_strictly_causal() -> None:
+    symbols = ("SPY", "TLT", "GLD", "UUP", "BTC/USD")
+    bars_map = {
+        sym: generate_synthetic_bars(symbol=sym, seed=70 + i)[0] for i, sym in enumerate(symbols)
+    }
+    fused_base = build_multi_asset_features(bars_map, timeframe="1Hour", anchor_symbols=symbols)
+    spy_base = fused_base["SPY"]
+
+    for col in ("xasset_bond_snr", "xasset_gold_snr", "xasset_usd_snr"):
+        assert col in spy_base.columns
+        assert np.all(np.isfinite(spy_base[col].to_numpy()))
+        assert np.max(np.abs(spy_base[col].to_numpy())) > 0.0
+
+    # Zero-leakage check: corrupting TLT/GLD/UUP AFTER cutoff t0 must not alter SPY at <= t0
+    cutoff = len(spy_base) // 2
+    cutoff_ts = spy_base["timestamp"].iloc[cutoff]
+    bars_mut = {sym: df.copy() for sym, df in bars_map.items()}
+    for macro_sym in ("TLT", "GLD", "UUP"):
+        mask = bars_mut[macro_sym]["timestamp"] > cutoff_ts
+        bars_mut[macro_sym].loc[mask, ["open", "high", "low", "close"]] *= 5.0
+
+    fused_mut = build_multi_asset_features(bars_mut, timeframe="1Hour", anchor_symbols=symbols)
+    spy_mut = fused_mut["SPY"]
+    for col in ("xasset_bond_snr", "xasset_gold_snr", "xasset_usd_snr"):
+        np.testing.assert_allclose(
+            spy_base[col].iloc[: cutoff + 1].to_numpy(),
+            spy_mut[col].iloc[: cutoff + 1].to_numpy(),
+            rtol=0.0,
+            atol=1e-12,
+        )
