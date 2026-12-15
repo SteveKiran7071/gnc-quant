@@ -54,9 +54,9 @@ spec:
             - "--poll-seconds"
             - "300"
             - "--ema-alpha"
-            - "0.20"
+            - "0.12"
             - "--deadband"
-            - "0.025"
+            - "0.035"
           ports:
             - name: metrics
               containerPort: 8000

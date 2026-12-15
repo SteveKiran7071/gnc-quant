@@ -1,0 +1,226 @@
+"""Full-universe Alpaca asset discovery and dynamic liquidity screener.
+
+Scans ALL active, tradable US equities (~13,500+) via Alpaca's batch snapshot API
+plus all active non-stablecoin USD crypto pairs (~33), ranking by dollar volume to
+surface the most liquid opportunities while recording exact shortability metadata.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from dataclasses import dataclass
+
+from alpaca.data.enums import DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockSnapshotRequest
+from alpaca.trading.client import TradingClient
+from alpaca.trading.enums import AssetClass, AssetStatus
+from alpaca.trading.requests import GetAssetsRequest
+from pydantic import BaseModel, Field
+
+from gnc_quant.config import Settings
+
+logger = logging.getLogger(__name__)
+
+_CLEAN_EQUITY_SYMBOL = re.compile(r"^[A-Z]{1,5}$")
+
+STABLECOIN_PAIRS: frozenset[str] = frozenset(
+    {
+        "USDC/USD",
+        "USDT/USD",
+        "USDG/USD",
+        "DAI/USD",
+        "PYUSD/USD",
+        "USDP/USD",
+        "TUSD/USD",
+        "BUSD/USD",
+    }
+)
+
+
+class UniverseScreenerConfig(BaseModel):
+    """Configuration for Stage-1 full-universe liquidity & tradability screening."""
+
+    top_n_equities: int = Field(default=50, ge=5, le=500)
+    include_all_crypto: bool = True
+    min_equity_price: float = Field(default=5.0, ge=0.0)
+    anchor_symbols: tuple[str, ...] = ("SPY", "QQQ", "NVDA", "BTC/USD", "ETH/USD")
+    snapshot_chunk_size: int = Field(default=1000, ge=50, le=2000)
+    refresh_interval_hours: float = Field(default=6.0, ge=0.1)
+
+
+@dataclass(frozen=True)
+class ScreenedUniverse:
+    """Result of one full-universe Alpaca scan."""
+
+    equities: tuple[str, ...]
+    crypto: tuple[str, ...]
+    shortable_symbols: frozenset[str]
+    dollar_volumes: dict[str, float]
+    scanned_equities_count: int
+    scanned_crypto_count: int
+
+    @property
+    def all_symbols(self) -> tuple[str, ...]:
+        return (*self.equities, *self.crypto)
+
+
+class AlpacaUniverseScreener:
+    """Monitors all tradable Alpaca equities and crypto via batch snapshots."""
+
+    def __init__(
+        self,
+        api_key: str,
+        secret_key: str,
+        config: UniverseScreenerConfig | None = None,
+        feed: DataFeed = DataFeed.IEX,
+    ) -> None:
+        if not api_key.strip() or not secret_key.strip():
+            raise RuntimeError("Alpaca Paper API credentials are required for universe screening.")
+        self.config = config or UniverseScreenerConfig()
+        self.feed = feed
+        # Hard paper-only lock on TradingClient
+        self._trading = TradingClient(
+            api_key=api_key.strip(), secret_key=secret_key.strip(), paper=True
+        )
+        self._stock_data = StockHistoricalDataClient(
+            api_key=api_key.strip(),
+            secret_key=secret_key.strip(),
+        )
+        self._cached: ScreenedUniverse | None = None
+        self._cached_at: float = 0.0
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        config: UniverseScreenerConfig | None = None,
+        feed: DataFeed = DataFeed.IEX,
+    ) -> AlpacaUniverseScreener:
+        return cls(
+            api_key=settings.alpaca_api_key.get_secret_value(),
+            secret_key=settings.alpaca_secret_key.get_secret_value(),
+            config=config,
+            feed=feed,
+        )
+
+    def get_universe(self, force_refresh: bool = False) -> ScreenedUniverse:
+        """Return cached screened universe, refreshing when stale or forced."""
+        age_hours = (time.monotonic() - self._cached_at) / 3600.0
+        if (
+            not force_refresh
+            and self._cached is not None
+            and age_hours < self.config.refresh_interval_hours
+        ):
+            return self._cached
+
+        universe = self.scan()
+        self._cached = universe
+        self._cached_at = time.monotonic()
+        return universe
+
+    def scan(self) -> ScreenedUniverse:
+        """Scan ALL active tradable Alpaca equities and crypto and return the Top-N liquid set."""
+        t0 = time.perf_counter()
+
+        # 1. Discover all active, tradable US equities
+        eq_assets = self._trading.get_all_assets(
+            GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY)
+        )
+        tradable_eq = [
+            a for a in eq_assets if a.tradable and _CLEAN_EQUITY_SYMBOL.match(str(a.symbol))
+        ]
+        shortable_set = {
+            str(a.symbol).upper()
+            for a in tradable_eq
+            if bool(getattr(a, "shortable", False))
+            and (
+                str(getattr(a, "borrow_status", "")).lower() in ("", "easy_to_borrow", "available")
+                or bool(getattr(a, "easy_to_borrow", False))
+            )
+        }
+
+        # 2. Discover all active, tradable non-stablecoin USD crypto pairs
+        cr_assets = self._trading.get_all_assets(
+            GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.CRYPTO)
+        )
+        crypto_symbols = sorted(
+            {
+                str(a.symbol).upper()
+                for a in cr_assets
+                if a.tradable
+                and str(a.symbol).upper().endswith("/USD")
+                and str(a.symbol).upper() not in STABLECOIN_PAIRS
+            }
+        )
+
+        # 3. Batch snapshot scan across ALL tradable US equities to rank by dollar volume
+        all_eq_syms = [str(a.symbol).upper() for a in tradable_eq]
+        dollar_vols: dict[str, float] = {}
+        chunk_sz = self.config.snapshot_chunk_size
+
+        for start in range(0, len(all_eq_syms), chunk_sz):
+            chunk = all_eq_syms[start : start + chunk_sz]
+            try:
+                snaps = self._stock_data.get_stock_snapshot(
+                    StockSnapshotRequest(symbol_or_symbols=chunk, feed=self.feed)
+                )
+            except Exception:
+                logger.warning(
+                    "Snapshot batch failed for chunk %d..%d; skipping.", start, start + len(chunk)
+                )
+                continue
+
+            for sym, snap in snaps.items():
+                bar = snap.daily_bar
+                if bar is None or float(bar.volume) <= 0.0:
+                    bar = snap.previous_daily_bar
+                if bar is None:
+                    continue
+                close_px = float(bar.close)
+                vol = float(bar.volume)
+                if close_px < self.config.min_equity_price or vol <= 0.0:
+                    continue
+                dollar_vols[str(sym).upper()] = close_px * vol
+
+        ranked_eq = sorted(dollar_vols.keys(), key=lambda s: dollar_vols[s], reverse=True)
+
+        # Ensure anchor equities are always included for stable cross-asset sensors
+        selected_eq: list[str] = []
+        anchor_eq = [s.upper() for s in self.config.anchor_symbols if "/" not in s]
+        for sym in anchor_eq:
+            if sym not in selected_eq:
+                selected_eq.append(sym)
+        for sym in ranked_eq:
+            if len(selected_eq) >= self.config.top_n_equities:
+                break
+            if sym not in selected_eq:
+                selected_eq.append(sym)
+
+        selected_cr: list[str] = list(crypto_symbols) if self.config.include_all_crypto else []
+        for sym in self.config.anchor_symbols:
+            if "/" in sym and sym.upper() not in selected_cr:
+                selected_cr.append(sym.upper())
+
+        elapsed = time.perf_counter() - t0
+        logger.info(
+            "Full-universe Alpaca scan complete in %.2fs: scanned %d equities & %d crypto -> "
+            "selected top %d equities (%d shortable) + %d crypto = %d active symbols.",
+            elapsed,
+            len(all_eq_syms),
+            len(crypto_symbols),
+            len(selected_eq),
+            len(set(selected_eq) & shortable_set),
+            len(selected_cr),
+            len(selected_eq) + len(selected_cr),
+        )
+        return ScreenedUniverse(
+            equities=tuple(selected_eq),
+            crypto=tuple(selected_cr),
+            shortable_symbols=frozenset(shortable_set),
+            dollar_volumes=dollar_vols,
+            scanned_equities_count=len(all_eq_syms),
+            scanned_crypto_count=len(crypto_symbols),
+        )
