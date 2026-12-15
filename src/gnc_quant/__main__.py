@@ -122,6 +122,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum |signal| required to open Long or Short; below stays Flat (default: 0.18).",
     )
     parser.add_argument(
+        "--exit-threshold",
+        type=float,
+        default=0.10,
+        help="Schmitt-trigger exit floor for open equity positions (default: 0.10).",
+    )
+    parser.add_argument(
+        "--min-hold-minutes",
+        type=float,
+        default=55.0,
+        help="Minimum hold cooldown in minutes between voluntary trades per symbol (default: 55).",
+    )
+    parser.add_argument(
         "--max-position-weight",
         type=float,
         default=0.15,
@@ -318,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_long_positions=args.max_longs,
                 max_short_positions=args.max_shorts,
                 entry_threshold=args.entry_threshold,
+                exit_threshold=args.exit_threshold,
                 crypto_entry_threshold=args.crypto_entry_threshold,
                 max_position_weight=args.max_position_weight,
                 max_gross_exposure=args.max_gross,
@@ -487,6 +500,7 @@ def main(argv: list[str] | None = None) -> int:
             timeframe=args.timeframe,
             poll_interval_seconds=args.poll_seconds,
             strategy_name=strategy_label,
+            min_hold_seconds=0.0 if args.simulate else max(0.0, args.min_hold_minutes * 60.0),
         ),
         controller_config=ctrl_cfg,
     )

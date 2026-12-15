@@ -61,6 +61,11 @@ class LoopConfig(BaseModel):
     poll_interval_seconds: float = Field(default=300.0, ge=0.05)
     strategy_name: str = "kalman_control"
     context_bars: int = Field(default=64, ge=8)
+    min_hold_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Minimum cooldown (seconds) between voluntary trades on the same symbol.",
+    )
 
 
 @dataclass(frozen=True)
@@ -121,6 +126,7 @@ class PaperTradingLoop:
 
         self._controllers: dict[str, ClosedLoopRiskController] = {}
         self._ema_signals: dict[str, float] = {}
+        self._last_trade_mono: dict[str, float] = {}
         self._stop_event = threading.Event()
 
     def request_stop(self) -> None:
@@ -276,6 +282,8 @@ class PaperTradingLoop:
                 logger.exception("Error scoring symbol %s in GNC loop.", sym)
 
         # 3. Portfolio-Level Automated Long / Flat / Short Allocation (when allocator is enabled)
+        acct = self.broker.get_account()
+        open_positions = {p.symbol: p for p in self.broker.get_all_positions()}
         alloc_decisions = None
         market_vol_z = self._estimate_market_vol_z(fused_features)
         if self.allocator is not None:
@@ -284,17 +292,27 @@ class PaperTradingLoop:
             )
             margin_short_ok = acct.equity >= float(min_short_eq)
             corr_map = self._compute_return_correlations(fused_features, list(scored.keys()))
-            candidates = [
-                AssetCandidate(
-                    symbol=sym,
-                    raw_signal=filt_sig,
-                    annual_vol=float(row["kf_annual_vol"]),
-                    is_shortable=(
-                        margin_short_ok and sym in shortable_symbols and not is_crypto_symbol(sym)
-                    ),
+            candidates = []
+            for sym, (row, _px, _raw, filt_sig, _ms, _ts) in scored.items():
+                held_pos = open_positions.get(sym)
+                cur_wt = (
+                    (held_pos.market_value / acct.equity)
+                    if (held_pos is not None and acct.equity > 0.0)
+                    else 0.0
                 )
-                for sym, (row, _px, _raw, filt_sig, _ms, _ts) in scored.items()
-            ]
+                candidates.append(
+                    AssetCandidate(
+                        symbol=sym,
+                        raw_signal=filt_sig,
+                        annual_vol=float(row["kf_annual_vol"]),
+                        is_shortable=(
+                            margin_short_ok
+                            and sym in shortable_symbols
+                            and not is_crypto_symbol(sym)
+                        ),
+                        current_weight=cur_wt,
+                    )
+                )
             alloc_decisions = self.allocator.allocate(
                 candidates,
                 correlation_matrix=corr_map,
@@ -304,8 +322,6 @@ class PaperTradingLoop:
         # 4. Compute Control Actions first, then execute in TWO PHASES:
         #    Phase A (risk-reducing: exits, flips, trims) -> frees buying power first
         #    Phase B (risk-increasing: new entries, scale-ups)
-        acct = self.broker.get_account()
-        open_positions = {p.symbol: p for p in self.broker.get_all_positions()}
         equity_market_open = self.broker.is_equity_market_open()
         open_working_symbols = self.broker.get_open_working_order_symbols()
 
@@ -488,27 +504,34 @@ class PaperTradingLoop:
                 receipt: OrderReceipt | None = None
 
                 if needs_trade:
+                    is_emergency = action.kill_switch_active or action.stop_loss_triggered
+                    last_t = self._last_trade_mono.get(sym)
+                    in_cooldown = (
+                        not is_emergency
+                        and self.config.min_hold_seconds > 0.0
+                        and last_t is not None
+                        and (time.monotonic() - last_t) < self.config.min_hold_seconds
+                    )
                     if not is_crypto and not equity_market_open:
                         skip_reason = "mkt_closed"
-                    elif (
-                        not (action.kill_switch_active or action.stop_loss_triggered)
-                        and sym in open_working_symbols
-                    ):
+                    elif not is_emergency and sym in open_working_symbols:
                         skip_reason = "in_flight"
+                    elif in_cooldown:
+                        skip_reason = "cooldown"
                     else:
                         receipt = self.broker.rebalance_to_weight(
                             symbol=sym,
                             target_weight=action.target_weight,
                             price=latest_price,
                             equity=acct.equity,
-                            emergency_flatten=action.kill_switch_active
-                            or action.stop_loss_triggered,
+                            emergency_flatten=is_emergency,
                             equity_market_open=equity_market_open,
                             open_working_symbols=open_working_symbols,
                         )
                         if receipt is not None:
                             orders_sent += 1
                             open_working_symbols.add(sym)
+                            self._last_trade_mono[sym] = time.monotonic()
                             if phase == 0:
                                 phase_a_traded = True
                             self.metrics.record_order(

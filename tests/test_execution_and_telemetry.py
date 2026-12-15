@@ -419,3 +419,44 @@ def test_news_sentiment_scoring_and_live_champion_hot_reload() -> None:
     reloaded_once[0] = True
     res2 = loop.run_once()
     assert res2[0].raw_signal == pytest.approx(0.90)
+
+
+def test_min_hold_cooldown_blocks_rapid_voluntary_churn() -> None:
+    bars, _ = generate_synthetic_bars(symbol="SPY", seed=404)
+    broker = SimulatedPaperBroker(initial_cash=100_000.0)
+    sig_val = [1.0]
+
+    class _TogglePredictor:
+        def predict_signals(
+            self, test_df: pd.DataFrame, context_df: pd.DataFrame | None = None
+        ) -> np.ndarray:
+            return np.full(len(test_df), sig_val[0], dtype=np.float64)
+
+    loop = PaperTradingLoop(
+        broker=broker,
+        bar_provider=lambda _sym: bars.iloc[:200].copy(),
+        predictor=_TogglePredictor(),
+        loop_config=LoopConfig(
+            symbols=("SPY",),
+            strategy_name="cooldown_test",
+            min_hold_seconds=3300.0,
+        ),
+        controller_config=ControllerConfig(
+            max_position_weight=0.20,
+            target_annual_vol=1.0,
+            vol_floor=1.0,
+            signal_ema_alpha=1.0,
+            min_rebalance_delta=0.01,
+        ),
+    )
+
+    # Cycle 1: opens SPY long cleanly
+    r1 = loop.run_once()
+    assert r1[0].receipt is not None
+    assert len(broker.orders) == 1
+
+    # Cycle 2 (immediately after): signal drops to 0.0, but cooldown suppresses rapid churn!
+    sig_val[0] = 0.0
+    r2 = loop.run_once()
+    assert r2[0].receipt is None
+    assert len(broker.orders) == 1

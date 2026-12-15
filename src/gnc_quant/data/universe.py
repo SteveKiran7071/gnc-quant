@@ -13,8 +13,8 @@ import time
 from dataclasses import dataclass
 
 from alpaca.data.enums import DataFeed
-from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockSnapshotRequest
+from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDataClient
+from alpaca.data.requests import CryptoSnapshotRequest, StockSnapshotRequest
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import AssetClass, AssetStatus
 from alpaca.trading.requests import GetAssetsRequest
@@ -46,6 +46,18 @@ class UniverseScreenerConfig(BaseModel):
     top_n_equities: int = Field(default=50, ge=5, le=500)
     include_all_crypto: bool = True
     min_equity_price: float = Field(default=5.0, ge=0.0)
+    top_n_crypto: int = Field(default=8, ge=2, le=50)
+    max_crypto_spread_pct: float = Field(
+        default=0.004,
+        gt=0.0,
+        le=0.25,
+        description="Max allowed live crypto bid-ask spread (0.004 = 0.40%).",
+    )
+    min_crypto_dollar_volume: float = Field(
+        default=1_000.0,
+        ge=0.0,
+        description="Minimum daily Alpaca dollar volume to exclude zero-volume altcoins.",
+    )
     anchor_symbols: tuple[str, ...] = (
         "SPY",
         "QQQ",
@@ -95,6 +107,10 @@ class AlpacaUniverseScreener:
             api_key=api_key.strip(), secret_key=secret_key.strip(), paper=True
         )
         self._stock_data = StockHistoricalDataClient(
+            api_key=api_key.strip(),
+            secret_key=secret_key.strip(),
+        )
+        self._crypto_data = CryptoHistoricalDataClient(
             api_key=api_key.strip(),
             secret_key=secret_key.strip(),
         )
@@ -208,18 +224,67 @@ class AlpacaUniverseScreener:
             if sym not in selected_eq:
                 selected_eq.append(sym)
 
-        selected_cr: list[str] = list(crypto_symbols) if self.config.include_all_crypto else []
+        selected_cr: list[str] = []
+        filtered_out_crypto = 0
+        if self.config.include_all_crypto and crypto_symbols:
+            try:
+                cr_snaps = self._crypto_data.get_crypto_snapshot(
+                    CryptoSnapshotRequest(symbol_or_symbols=crypto_symbols)
+                )
+                ranked_cr: list[tuple[float, str]] = []
+                for sym in crypto_symbols:
+                    snap = cr_snaps.get(sym)
+                    q = getattr(snap, "latest_quote", None) if snap is not None else None
+                    if q is None:
+                        filtered_out_crypto += 1
+                        continue
+                    bid = float(getattr(q, "bid_price", 0.0) or 0.0)
+                    ask = float(getattr(q, "ask_price", 0.0) or 0.0)
+                    mid = 0.5 * (bid + ask)
+                    if bid <= 0.0 or ask <= 0.0 or mid <= 0.0:
+                        filtered_out_crypto += 1
+                        continue
+                    spread_pct = (ask - bid) / mid
+                    bar = getattr(snap, "daily_bar", None)
+                    day_vol = (
+                        float(bar.close) * float(bar.volume)
+                        if (bar is not None and float(bar.volume) > 0.0)
+                        else 0.0
+                    )
+                    if day_vol <= 0.0:
+                        prev_bar = getattr(snap, "previous_daily_bar", None)
+                        if prev_bar is not None and float(prev_bar.volume) > 0.0:
+                            day_vol = float(prev_bar.close) * float(prev_bar.volume)
+
+                    if (
+                        spread_pct <= self.config.max_crypto_spread_pct
+                        and day_vol >= self.config.min_crypto_dollar_volume
+                    ):
+                        ranked_cr.append((day_vol, sym))
+                        dollar_vols[sym] = day_vol
+                    else:
+                        filtered_out_crypto += 1
+
+                ranked_cr.sort(key=lambda item: item[0], reverse=True)
+                selected_cr = [sym for _, sym in ranked_cr[: self.config.top_n_crypto]]
+            except Exception as exc:
+                logger.warning(
+                    "Crypto liquidity snapshot check failed (%s); falling back to anchor crypto.",
+                    exc,
+                )
         for sym in self.config.anchor_symbols:
             if "/" in sym and sym.upper() not in selected_cr:
                 selected_cr.append(sym.upper())
 
         elapsed = time.perf_counter() - t0
         logger.info(
-            "Full-universe Alpaca scan complete in %.2fs: scanned %d equities & %d crypto -> "
-            "selected top %d equities (%d shortable) + %d crypto = %d active symbols.",
+            "Full-universe Alpaca scan complete in %.2fs: scanned %d equities & %d crypto "
+            "(filtered %d illiquid/wide-spread crypto) -> selected top %d equities (%d shortable) "
+            "+ %d liquid crypto = %d active symbols.",
             elapsed,
             len(all_eq_syms),
             len(crypto_symbols),
+            filtered_out_crypto,
             len(selected_eq),
             len(set(selected_eq) & shortable_set),
             len(selected_cr),

@@ -280,3 +280,37 @@ def test_macro_cross_asset_sensors_are_populated_and_strictly_causal() -> None:
             rtol=0.0,
             atol=1e-12,
         )
+
+
+def test_allocator_schmitt_trigger_hysteresis_prevents_boundary_whipsaw() -> None:
+    cfg = AllocatorConfig(
+        max_long_positions=2,
+        max_short_positions=2,
+        entry_threshold=0.18,
+        exit_threshold=0.10,
+        max_position_weight=0.15,
+    )
+    alloc = CrossSectionalPortfolioAllocator(cfg)
+    candidates = [
+        # Already held LONG: signal dipped to 0.15 (< 0.18 entry, >= 0.10 exit) -> MUST stay LONG
+        AssetCandidate(
+            "EFA", raw_signal=0.15, annual_vol=0.20, is_shortable=True, current_weight=0.15
+        ),
+        # Already held LONG: signal dropped to 0.08 (< 0.10 exit) -> exits to FLAT
+        AssetCandidate(
+            "XLF", raw_signal=0.08, annual_vol=0.20, is_shortable=True, current_weight=0.15
+        ),
+        # Currently FLAT: signal is 0.15 (< 0.18 entry) -> MUST stay FLAT
+        AssetCandidate(
+            "SPY", raw_signal=0.15, annual_vol=0.20, is_shortable=True, current_weight=0.0
+        ),
+        # Already held SHORT: signal bounced to -0.14 (> -0.18 entry, <= -0.10 exit) -> stays SHORT
+        AssetCandidate(
+            "META", raw_signal=-0.14, annual_vol=0.25, is_shortable=True, current_weight=-0.10
+        ),
+    ]
+    decisions = alloc.allocate(candidates)
+    assert decisions["EFA"].direction == "long"
+    assert decisions["XLF"].direction == "flat"
+    assert decisions["SPY"].direction == "flat"
+    assert decisions["META"].direction == "short"

@@ -28,11 +28,29 @@ class AllocatorConfig(BaseModel):
         le=1.0,
         description="Minimum |signal| required for US equities to enter Long/Short; else Flat.",
     )
+    exit_threshold: float = Field(
+        default=0.10,
+        ge=0.0,
+        le=1.0,
+        description="Schmitt-trigger exit floor for open equity positions.",
+    )
     crypto_entry_threshold: float = Field(
         default=0.26,
         ge=0.0,
         le=1.0,
         description="Higher conviction threshold for 24/7 crypto to offset wider spreads/fees.",
+    )
+    crypto_exit_threshold: float = Field(
+        default=0.14,
+        ge=0.0,
+        le=1.0,
+        description="Schmitt-trigger exit floor for open 24/7 crypto positions.",
+    )
+    incumbent_score_bonus: float = Field(
+        default=0.15,
+        ge=0.0,
+        le=2.0,
+        description="Ranking hysteresis bonus for already-held positions to suppress top-K churn.",
     )
     max_position_weight: float = Field(default=0.15, gt=0.0, le=1.0)
     max_gross_exposure: float = Field(default=1.00, gt=0.0, le=2.0)
@@ -79,6 +97,7 @@ class AssetCandidate:
     raw_signal: float
     annual_vol: float
     is_shortable: bool = False
+    current_weight: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -191,21 +210,32 @@ class CrossSectionalPortfolioAllocator:
             )
             score = sig / eff_vol
             is_crypto = "/" in sym
-            threshold = (
+            entry_thr = (
                 max(cfg.entry_threshold, cfg.crypto_entry_threshold)
                 if is_crypto
                 else cfg.entry_threshold
             )
+            exit_thr = min(
+                entry_thr,
+                cfg.crypto_exit_threshold if is_crypto else cfg.exit_threshold,
+            )
+            is_held_long = cand.current_weight > 0.01
+            is_held_short = cand.current_weight < -0.01
 
-            if sig >= threshold:
-                long_pool.append((score, cand, eff_vol))
-            elif sig <= -threshold:
+            long_thr = exit_thr if is_held_long else entry_thr
+            short_thr = exit_thr if is_held_short else entry_thr
+
+            if sig >= long_thr:
+                rank_score = score + (cfg.incumbent_score_bonus if is_held_long else 0.0)
+                long_pool.append((rank_score, cand, eff_vol))
+            elif sig <= -short_thr:
                 if (
                     cand.is_shortable
                     and cfg.max_short_positions > 0
                     and cfg.max_short_exposure > 0.0
                 ):
-                    short_pool.append((abs(score), cand, eff_vol))
+                    rank_score = abs(score) + (cfg.incumbent_score_bonus if is_held_short else 0.0)
+                    short_pool.append((rank_score, cand, eff_vol))
                 else:
                     decisions[sym] = AssetDecision(
                         symbol=sym,
