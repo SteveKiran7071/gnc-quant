@@ -98,6 +98,7 @@ class AssetCandidate:
     annual_vol: float
     is_shortable: bool = False
     current_weight: float = 0.0
+    locked_in_cooldown: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,13 +137,14 @@ class CrossSectionalPortfolioAllocator:
         pool: list[tuple[float, AssetCandidate, float]],
         max_positions: int,
         correlation_matrix: dict[tuple[str, str], float] | None,
+        locked_selected: list[tuple[float, AssetCandidate, float]] | None = None,
     ) -> tuple[
         list[tuple[float, AssetCandidate, float]],
         list[tuple[float, AssetCandidate, float, str]],
     ]:
-        """Greedily pick up to ``max_positions`` while preventing correlated cluster overload."""
+        """Greedily pick up to ``max_positions`` while honoring cooldown-locked holdings."""
         cfg = self.config
-        selected: list[tuple[float, AssetCandidate, float]] = []
+        selected: list[tuple[float, AssetCandidate, float]] = list(locked_selected or [])
         rejected: list[tuple[float, AssetCandidate, float, str]] = []
 
         for item in pool:
@@ -193,6 +195,8 @@ class CrossSectionalPortfolioAllocator:
             return {}
 
         cfg = self.config
+        locked_longs: list[tuple[float, AssetCandidate, float]] = []
+        locked_shorts: list[tuple[float, AssetCandidate, float]] = []
         long_pool: list[tuple[float, AssetCandidate, float]] = []
         short_pool: list[tuple[float, AssetCandidate, float]] = []
         decisions: dict[str, AssetDecision] = {}
@@ -209,6 +213,14 @@ class CrossSectionalPortfolioAllocator:
                 cfg.vol_floor,
             )
             score = sig / eff_vol
+
+            # Reserve slot & gross budget for open positions currently locked in hold cooldown
+            if cand.locked_in_cooldown and abs(cand.current_weight) > 0.01:
+                if cand.current_weight > 0.0:
+                    locked_longs.append((score, cand, eff_vol))
+                else:
+                    locked_shorts.append((abs(score), cand, eff_vol))
+                continue
             is_crypto = "/" in sym
             entry_thr = (
                 max(cfg.entry_threshold, cfg.crypto_entry_threshold)
@@ -260,10 +272,10 @@ class CrossSectionalPortfolioAllocator:
         short_pool.sort(key=lambda item: item[0], reverse=True)
 
         selected_longs, rejected_longs = self._select_diversified_top_k(
-            long_pool, cfg.max_long_positions, correlation_matrix
+            long_pool, cfg.max_long_positions, correlation_matrix, locked_selected=locked_longs
         )
         selected_shorts, rejected_shorts = self._select_diversified_top_k(
-            short_pool, cfg.max_short_positions, correlation_matrix
+            short_pool, cfg.max_short_positions, correlation_matrix, locked_selected=locked_shorts
         )
 
         for score, cand, _, rej_reason in rejected_longs:
@@ -288,19 +300,28 @@ class CrossSectionalPortfolioAllocator:
             )
 
         # Compute initial vol-targeted weights capped by max_position_weight
+        locked_syms = {c.symbol.strip().upper() for _, c, _ in (*locked_longs, *locked_shorts)}
         long_weights: dict[str, tuple[float, float, float]] = {}
         for score, cand, eff_vol in selected_longs:
             sym = cand.symbol.strip().upper()
-            sig = float(np.clip(cand.raw_signal, 0.0, 1.0))
-            wt = min(sig * (cfg.target_annual_vol / eff_vol), cfg.max_position_weight)
-            long_weights[sym] = (wt, sig, score)
+            if sym in locked_syms:
+                wt = min(max(cand.current_weight, 0.0), cfg.max_position_weight)
+                long_weights[sym] = (wt, float(cand.raw_signal), score)
+            else:
+                sig = float(np.clip(cand.raw_signal, 0.0, 1.0))
+                wt = min(sig * (cfg.target_annual_vol / eff_vol), cfg.max_position_weight)
+                long_weights[sym] = (wt, sig, score)
 
         short_weights: dict[str, tuple[float, float, float]] = {}
         for abs_score, cand, eff_vol in selected_shorts:
             sym = cand.symbol.strip().upper()
-            sig = float(np.clip(cand.raw_signal, -1.0, 0.0))
-            wt = -min(abs(sig) * (cfg.target_annual_vol / eff_vol), cfg.max_position_weight)
-            short_weights[sym] = (wt, sig, -abs_score)
+            if sym in locked_syms:
+                wt = -min(abs(cand.current_weight), cfg.max_position_weight)
+                short_weights[sym] = (wt, float(cand.raw_signal), -abs_score)
+            else:
+                sig = float(np.clip(cand.raw_signal, -1.0, 0.0))
+                wt = -min(abs(sig) * (cfg.target_annual_vol / eff_vol), cfg.max_position_weight)
+                short_weights[sym] = (wt, sig, -abs_score)
 
         # Enforce hard short-book exposure cap
         total_short = sum(abs(v[0]) for v in short_weights.values())

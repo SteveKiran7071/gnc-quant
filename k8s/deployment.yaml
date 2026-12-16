@@ -53,6 +53,7 @@ spec:
             - "0.10"
             - "--min-hold-minutes"
             - "55"
+            - "--completed-bars-only"
             - "--crypto-entry-threshold"
             - "0.26"
             - "--max-pair-corr"

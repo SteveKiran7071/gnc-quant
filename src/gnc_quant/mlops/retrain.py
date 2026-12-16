@@ -241,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip live Alpaca refresh and train directly on cached Parquet files.",
     )
     parser.add_argument("--epochs", type=int, default=18)
+    parser.add_argument("--target-horizon", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
@@ -278,12 +279,19 @@ def main(argv: list[str] | None = None) -> int:
     onnx_summary = train_universal_onnx_model(
         fused_features_by_symbol=fused,
         output_onnx_path=staged_onnx,
-        config=UniversalTrainConfig(epochs=args.epochs, seed=args.seed),
+        config=UniversalTrainConfig(
+            epochs=args.epochs,
+            target_horizon=args.target_horizon,
+            seed=args.seed,
+        ),
     )
     lgbm_summary = train_universal_lgbm_model(
         fused_features_by_symbol=fused,
         output_model_path=staged_lgbm,
-        config=UniversalLGBMConfig(seed=args.seed),
+        config=UniversalLGBMConfig(
+            target_horizon=args.target_horizon,
+            seed=args.seed,
+        ),
     )
     print(f"   ONNX summary: {json.dumps(onnx_summary)}", flush=True)
     print(f"   LGBM summary: {json.dumps(lgbm_summary)}", flush=True)

@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Protocol
 
 import numpy as np
@@ -22,9 +23,14 @@ from gnc_quant.control import (
     CrossSectionalPortfolioAllocator,
     DirectionCall,
 )
-from gnc_quant.data import ScreenedUniverse, is_crypto_symbol
+from gnc_quant.data import ScreenedUniverse, is_crypto_symbol, timeframe_to_seconds
 from gnc_quant.estimation import KalmanConfig, build_multi_asset_features
-from gnc_quant.execution.broker import OrderReceipt, PaperBroker, SimulatedPaperBroker
+from gnc_quant.execution.broker import (
+    OrderReceipt,
+    PaperBroker,
+    SimulatedPaperBroker,
+    compute_adaptive_stop_pct,
+)
 from gnc_quant.models.ensemble import AdaptiveEnsemblePredictor
 from gnc_quant.telemetry import NtfyNotifier, TelemetryMetrics, TelemetryServer, TradeAuditLogger
 
@@ -65,6 +71,14 @@ class LoopConfig(BaseModel):
         default=0.0,
         ge=0.0,
         description="Minimum cooldown (seconds) between voluntary trades on the same symbol.",
+    )
+    completed_bars_only: bool = Field(
+        default=False,
+        description="Drop incomplete in-progress bars for features & rebalance only on bar close.",
+    )
+    adaptive_stop_loss: bool = Field(
+        default=True,
+        description="Scale broker OTO stop-loss distance using live Kalman daily volatility.",
     )
 
 
@@ -127,6 +141,7 @@ class PaperTradingLoop:
         self._controllers: dict[str, ClosedLoopRiskController] = {}
         self._ema_signals: dict[str, float] = {}
         self._last_trade_mono: dict[str, float] = {}
+        self._last_rebalance_bar_ts: dict[str, pd.Timestamp] = {}
         self._stop_event = threading.Event()
 
     def request_stop(self) -> None:
@@ -212,13 +227,45 @@ class PaperTradingLoop:
             if self.controller_config.allow_short:
                 shortable_symbols = frozenset(s for s in symbols_tuple if not is_crypto_symbol(s))
 
-        # 1. Fetch bars in batch & run O(N) anchor-fused Navigation across all symbols
+        # 1. Fetch bars in batch & strip incomplete in-progress bars for clean ML features
         bars_by_symbol, fetch_err = self._fetch_bars_for_symbols(symbols_tuple)
         had_error = had_error or fetch_err
 
-        anchor_arg = ANCHOR_SENSORS if len(bars_by_symbol) > 8 else None
+        live_prices: dict[str, float] = {
+            sym: float(df["close"].iloc[-1]) for sym, df in bars_by_symbol.items() if not df.empty
+        }
+        feature_bars = bars_by_symbol
+        rebalance_due: dict[str, bool] = {"equity": True, "crypto": True}
+        latest_closed_by_ac: dict[str, pd.Timestamp] = {}
+
+        if self.config.completed_bars_only and bars_by_symbol:
+            bar_sec = max(60, int(timeframe_to_seconds(self.config.timeframe)))
+            now_epoch = int(datetime.now(tz=UTC).timestamp())
+            current_bar_start = pd.Timestamp((now_epoch // bar_sec) * bar_sec, unit="s", tz="UTC")
+            filtered_bars: dict[str, pd.DataFrame] = {}
+            for sym, df in bars_by_symbol.items():
+                if df.empty:
+                    continue
+                ts = pd.to_datetime(df["timestamp"], utc=True)
+                closed = df[ts < current_bar_start]
+                use_df = closed if len(closed) >= 32 else df
+                filtered_bars[sym] = use_df
+                ac = "crypto" if is_crypto_symbol(sym) else "equity"
+                last_ts = pd.Timestamp(use_df["timestamp"].iloc[-1])
+                prev_best = latest_closed_by_ac.get(ac)
+                if prev_best is None or last_ts > prev_best:
+                    latest_closed_by_ac[ac] = last_ts
+            feature_bars = filtered_bars
+            for ac in ("equity", "crypto"):
+                last_ts = latest_closed_by_ac.get(ac)
+                prev_rebal = self._last_rebalance_bar_ts.get(ac)
+                rebalance_due[ac] = last_ts is not None and (
+                    prev_rebal is None or last_ts > prev_rebal
+                )
+
+        anchor_arg = ANCHOR_SENSORS if len(feature_bars) > 8 else None
         fused_features = build_multi_asset_features(
-            bars_by_symbol=bars_by_symbol,
+            bars_by_symbol=feature_bars,
             kalman_config=self.kalman_config,
             timeframe=self.config.timeframe,
             anchor_symbols=anchor_arg,
@@ -227,33 +274,28 @@ class PaperTradingLoop:
         # 1b. Online Adaptive Meta-Controller feedback: update expert weights strictly causally
         # from realized returns since the previous cycle BEFORE scoring new signals.
         if isinstance(self.predictor, AdaptiveEnsemblePredictor):
-            latest_px = {
-                sym: float(df["close"].iloc[-1])
-                for sym, df in bars_by_symbol.items()
-                if not df.empty
-            }
             latest_vol = {
                 sym: float(fdf["kf_innovation_std"].iloc[-1])
                 for sym, fdf in fused_features.items()
                 if not fdf.empty and "kf_innovation_std" in fdf.columns
             }
-            self.predictor.update_with_realized_outcomes(latest_px, latest_vol)
+            self.predictor.update_with_realized_outcomes(live_prices, latest_vol)
             self.metrics.record_ensemble(self.predictor.weights, self.predictor.scores)
 
         # 2. Guidance: score every symbol, apply optional bounded news tilt & low-pass filter
         sentiment_scores: dict[str, float] = {}
         if self.sentiment_provider is not None and self.news_max_tilt > 0.0:
             try:
-                sentiment_scores = self.sentiment_provider(tuple(bars_by_symbol.keys()))
+                sentiment_scores = self.sentiment_provider(tuple(feature_bars.keys()))
             except Exception:
                 logger.exception("News sentiment fetch failed; continuing with neutral sentiment.")
 
         scored: dict[str, tuple[pd.Series, float, float, float, float, pd.Timestamp]] = {}
-        for sym, bars_df in bars_by_symbol.items():
+        for sym, bars_df in feature_bars.items():
             if sym not in fused_features or fused_features[sym].empty:
                 continue
             try:
-                latest_price = float(bars_df["close"].iloc[-1])
+                latest_price = live_prices.get(sym, float(bars_df["close"].iloc[-1]))
                 latest_ts = pd.Timestamp(bars_df["timestamp"].iloc[-1])
                 if isinstance(self.broker, SimulatedPaperBroker):
                     self.broker.update_market_price(sym, latest_price)
@@ -293,12 +335,20 @@ class PaperTradingLoop:
             margin_short_ok = acct.equity >= float(min_short_eq)
             corr_map = self._compute_return_correlations(fused_features, list(scored.keys()))
             candidates = []
+            now_mono = time.monotonic()
             for sym, (row, _px, _raw, filt_sig, _ms, _ts) in scored.items():
                 held_pos = open_positions.get(sym)
                 cur_wt = (
                     (held_pos.market_value / acct.equity)
                     if (held_pos is not None and acct.equity > 0.0)
                     else 0.0
+                )
+                last_t = self._last_trade_mono.get(sym)
+                is_locked = (
+                    held_pos is not None
+                    and self.config.min_hold_seconds > 0.0
+                    and last_t is not None
+                    and (now_mono - last_t) < self.config.min_hold_seconds
                 )
                 candidates.append(
                     AssetCandidate(
@@ -311,6 +361,7 @@ class PaperTradingLoop:
                             and not is_crypto_symbol(sym)
                         ),
                         current_weight=cur_wt,
+                        locked_in_cooldown=is_locked,
                     )
                 )
             alloc_decisions = self.allocator.allocate(
@@ -505,6 +556,7 @@ class PaperTradingLoop:
 
                 if needs_trade:
                     is_emergency = action.kill_switch_active or action.stop_loss_triggered
+                    ac_key = "crypto" if is_crypto else "equity"
                     last_t = self._last_trade_mono.get(sym)
                     in_cooldown = (
                         not is_emergency
@@ -514,11 +566,21 @@ class PaperTradingLoop:
                     )
                     if not is_crypto and not equity_market_open:
                         skip_reason = "mkt_closed"
+                    elif not is_emergency and not rebalance_due.get(ac_key, True):
+                        skip_reason = "await_bar_close"
                     elif not is_emergency and sym in open_working_symbols:
                         skip_reason = "in_flight"
                     elif in_cooldown:
                         skip_reason = "cooldown"
                     else:
+                        stop_override = (
+                            compute_adaptive_stop_pct(
+                                float(latest_row["kf_annual_vol"]),
+                                is_crypto=is_crypto,
+                            )
+                            if self.config.adaptive_stop_loss
+                            else None
+                        )
                         receipt = self.broker.rebalance_to_weight(
                             symbol=sym,
                             target_weight=action.target_weight,
@@ -527,6 +589,7 @@ class PaperTradingLoop:
                             emergency_flatten=is_emergency,
                             equity_market_open=equity_market_open,
                             open_working_symbols=open_working_symbols,
+                            stop_loss_pct_override=stop_override,
                         )
                         if receipt is not None:
                             orders_sent += 1
@@ -632,6 +695,13 @@ class PaperTradingLoop:
             except Exception:
                 had_error = True
                 logger.exception("Error managing symbol %s in GNC loop.", sym)
+
+        # Record processed completed bar timestamps (only when market was tradable)
+        if self.config.completed_bars_only:
+            if equity_market_open and "equity" in latest_closed_by_ac and rebalance_due["equity"]:
+                self._last_rebalance_bar_ts["equity"] = latest_closed_by_ac["equity"]
+            if "crypto" in latest_closed_by_ac and rebalance_due["crypto"]:
+                self._last_rebalance_bar_ts["crypto"] = latest_closed_by_ac["crypto"]
 
         # Refresh post-trade account & portfolio exposure telemetry
         acct_after = self.broker.get_account()

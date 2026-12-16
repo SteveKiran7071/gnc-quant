@@ -314,3 +314,35 @@ def test_allocator_schmitt_trigger_hysteresis_prevents_boundary_whipsaw() -> Non
     assert decisions["XLF"].direction == "flat"
     assert decisions["SPY"].direction == "flat"
     assert decisions["META"].direction == "short"
+
+
+def test_allocator_reserves_slots_and_gross_cap_for_cooldown_locked_positions() -> None:
+    cfg = AllocatorConfig(
+        max_long_positions=2,
+        max_short_positions=0,
+        entry_threshold=0.18,
+        max_position_weight=0.15,
+        max_gross_exposure=0.30,
+        target_annual_vol=0.20,
+    )
+    alloc = CrossSectionalPortfolioAllocator(cfg)
+    candidates = [
+        # KRE is locked in cooldown with weak signal: MUST keep its slot & count against gross cap
+        AssetCandidate(
+            "KRE",
+            raw_signal=0.02,
+            annual_vol=0.20,
+            is_shortable=True,
+            current_weight=0.15,
+            locked_in_cooldown=True,
+        ),
+        AssetCandidate("AMZN", raw_signal=0.80, annual_vol=0.20, is_shortable=True),
+        AssetCandidate("DIS", raw_signal=0.70, annual_vol=0.20, is_shortable=True),
+    ]
+    decisions = alloc.allocate(candidates)
+    assert decisions["KRE"].direction == "long"
+    assert decisions["AMZN"].direction == "long"
+    # Only 1 remaining slot left -> DIS must stay flat and total gross stays <= 0.30!
+    assert decisions["DIS"].direction == "flat"
+    gross = sum(abs(d.target_weight) for d in decisions.values())
+    assert gross <= 0.30 + 1e-9

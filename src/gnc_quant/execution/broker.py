@@ -112,6 +112,23 @@ class SlidingWindowRateLimiter:
         return True
 
 
+def compute_adaptive_stop_pct(
+    annual_vol: float,
+    *,
+    is_crypto: bool = False,
+    vol_multiple: float = 2.5,
+    min_pct: float = 0.02,
+    max_pct: float = 0.065,
+    fallback_pct: float = 0.04,
+) -> float:
+    """Scale OTO stop-loss distance proportionally to Kalman daily volatility."""
+    if not math.isfinite(annual_vol) or annual_vol <= 0.0:
+        return fallback_pct
+    days_per_year = 365.0 if is_crypto else 252.0
+    daily_vol = annual_vol / math.sqrt(days_per_year)
+    return float(max(min_pct, min(max_pct, vol_multiple * daily_vol)))
+
+
 class PaperBroker(ABC):
     """Abstract paper-trading broker interface shared by Alpaca Paper and local simulation."""
 
@@ -145,6 +162,7 @@ class PaperBroker(ABC):
         emergency_flatten: bool = False,
         equity_market_open: bool | None = None,
         open_working_symbols: set[str] | None = None,
+        stop_loss_pct_override: float | None = None,
     ) -> OrderReceipt | None:
         """Compute delta and submit a bounded Long/Flat/Short paper order (or None)."""
 
@@ -329,6 +347,7 @@ class AlpacaPaperBroker(PaperBroker):
         emergency_flatten: bool = False,
         equity_market_open: bool | None = None,
         open_working_symbols: set[str] | None = None,
+        stop_loss_pct_override: float | None = None,
     ) -> OrderReceipt | None:
         sym = symbol.strip().upper()
         is_crypto = is_crypto_symbol(sym)
@@ -449,15 +468,20 @@ class AlpacaPaperBroker(PaperBroker):
                 )
 
                 if is_opening_or_adding_long or is_opening_or_adding_short:
+                    eff_stop_pct = (
+                        float(stop_loss_pct_override)
+                        if (stop_loss_pct_override is not None and stop_loss_pct_override > 0.0)
+                        else self.safety.stop_loss_pct
+                    )
                     if is_opening_or_adding_long:
-                        stop_price = round(price * (1.0 - self.safety.stop_loss_pct), 2)
+                        stop_price = round(price * (1.0 - eff_stop_pct), 2)
                         tp_price = (
                             round(price * (1.0 + self.safety.take_profit_pct), 2)
                             if self.safety.take_profit_pct is not None
                             else None
                         )
                     else:
-                        stop_price = round(price * (1.0 + self.safety.stop_loss_pct), 2)
+                        stop_price = round(price * (1.0 + eff_stop_pct), 2)
                         tp_price = (
                             round(price * (1.0 - self.safety.take_profit_pct), 2)
                             if self.safety.take_profit_pct is not None
@@ -607,6 +631,7 @@ class SimulatedPaperBroker(PaperBroker):
         emergency_flatten: bool = False,
         equity_market_open: bool | None = None,
         open_working_symbols: set[str] | None = None,
+        stop_loss_pct_override: float | None = None,
     ) -> OrderReceipt | None:
         sym = symbol.strip().upper()
         is_crypto = is_crypto_symbol(sym)
@@ -723,11 +748,16 @@ class SimulatedPaperBroker(PaperBroker):
         is_opening_short = (
             not is_crypto and not used_fractional and side == "sell" and prev_qty <= 0.0
         )
+        eff_stop_pct = (
+            float(stop_loss_pct_override)
+            if (stop_loss_pct_override is not None and stop_loss_pct_override > 0.0)
+            else self.safety.stop_loss_pct
+        )
         if is_opening_long:
-            stop_price: float | None = round(price * (1.0 - self.safety.stop_loss_pct), 2)
+            stop_price: float | None = round(price * (1.0 - eff_stop_pct), 2)
             order_class = "oto"
         elif is_opening_short:
-            stop_price = round(price * (1.0 + self.safety.stop_loss_pct), 2)
+            stop_price = round(price * (1.0 + eff_stop_pct), 2)
             order_class = "oto"
         else:
             stop_price = None

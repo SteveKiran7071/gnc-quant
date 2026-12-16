@@ -45,6 +45,8 @@ spec:
                 - "365"
                 - "--epochs"
                 - "14"
+                - "--target-horizon"
+                - "4"
               env:
                 - name: TRADING_MODE
                   value: "paper"

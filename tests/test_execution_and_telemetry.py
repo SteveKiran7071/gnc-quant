@@ -30,6 +30,7 @@ from gnc_quant.execution import (
     SimulatedPaperBroker,
     SlidingWindowRateLimiter,
 )
+from gnc_quant.execution.broker import compute_adaptive_stop_pct
 from gnc_quant.models import (
     KalmanProportionalStrategy,
     PyTorchSequenceStrategy,
@@ -472,3 +473,60 @@ def test_min_hold_cooldown_blocks_rapid_voluntary_churn() -> None:
     r2 = loop.run_once()
     assert r2[0].receipt is None
     assert len(broker.orders) == 1
+
+
+def test_adaptive_vol_stop_loss_and_completed_bar_rebalance_gating() -> None:
+    # Calm blue chip (16% annual vol) -> tighter stop (~2.5%); wild stock (68% vol) -> 6.5% cap
+    calm_stop = compute_adaptive_stop_pct(0.16, is_crypto=False)
+    wild_stop = compute_adaptive_stop_pct(0.68, is_crypto=False)
+    assert 0.02 <= calm_stop < 0.03
+    assert wild_stop == pytest.approx(0.065)
+
+    broker = SimulatedPaperBroker(initial_cash=100_000.0)
+    r_calm = broker.rebalance_to_weight(
+        "KO", target_weight=0.10, price=100.0, equity=100_000.0, stop_loss_pct_override=calm_stop
+    )
+    r_wild = broker.rebalance_to_weight(
+        "SNDK", target_weight=-0.10, price=100.0, equity=100_000.0, stop_loss_pct_override=wild_stop
+    )
+    assert r_calm is not None and r_calm.stop_loss_price == pytest.approx(
+        round(100.0 * (1.0 - calm_stop), 2)
+    )
+    assert r_wild is not None and r_wild.stop_loss_price == pytest.approx(106.50)
+
+    # Completed-bar gating: same latest completed bar on cycle 2 suppresses duplicate rebalance
+    bars, _ = generate_synthetic_bars(symbol="SPY", seed=505)
+    broker2 = SimulatedPaperBroker(initial_cash=100_000.0)
+    sig_val = [1.0]
+
+    class _TogglePred:
+        def predict_signals(
+            self, test_df: pd.DataFrame, context_df: pd.DataFrame | None = None
+        ) -> np.ndarray:
+            return np.full(len(test_df), sig_val[0], dtype=np.float64)
+
+    loop = PaperTradingLoop(
+        broker=broker2,
+        bar_provider=lambda _sym: bars.iloc[:200].copy(),
+        predictor=_TogglePred(),
+        loop_config=LoopConfig(
+            symbols=("SPY",),
+            strategy_name="bar_close_test",
+            completed_bars_only=True,
+        ),
+        controller_config=ControllerConfig(
+            max_position_weight=0.20,
+            target_annual_vol=1.0,
+            vol_floor=1.0,
+            signal_ema_alpha=1.0,
+            min_rebalance_delta=0.01,
+        ),
+    )
+    # Cycle 1: trades on initial completed bar
+    c1 = loop.run_once()
+    assert c1[0].receipt is not None
+    # Cycle 2: same completed bar timestamp -> skips voluntary rebalance (await_bar_close)
+    sig_val[0] = 0.0
+    c2 = loop.run_once()
+    assert c2[0].receipt is None
+    assert len(broker2.orders) == 1

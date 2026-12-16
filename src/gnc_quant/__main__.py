@@ -134,6 +134,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum hold cooldown in minutes between voluntary trades per symbol (default: 55).",
     )
     parser.add_argument(
+        "--completed-bars-only",
+        action="store_true",
+        help="Compute features only on completed bars and rebalance signals once per bar close.",
+    )
+    parser.add_argument(
         "--max-position-weight",
         type=float,
         default=0.15,
@@ -502,6 +507,7 @@ def main(argv: list[str] | None = None) -> int:
             poll_interval_seconds=args.poll_seconds,
             strategy_name=strategy_label,
             min_hold_seconds=0.0 if args.simulate else max(0.0, args.min_hold_minutes * 60.0),
+            completed_bars_only=(args.completed_bars_only and not args.simulate),
         ),
         controller_config=ctrl_cfg,
     )
