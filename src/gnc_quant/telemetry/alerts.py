@@ -32,6 +32,10 @@ class NtfyConfig(BaseModel):
         ge=0.0,
         description="Minimum seconds between duplicate notifications with the same dedup_key.",
     )
+    rebalance_priority: NtfyPriority = Field(
+        default="low",
+        description="ntfy priority for routine buy/sell rebalances ('low' = silent).",
+    )
 
 
 class NtfyNotifier:
@@ -140,7 +144,7 @@ class NtfyNotifier:
                 f"Equity: ${equity:,.2f} | Gross: {gross_exposure * 100:.1f}% | "
                 f"VolZ: {market_vol_z:+.2f}\n{lines}"
             ),
-            priority="default",
+            priority=self.config.rebalance_priority,
             tags=("money_with_wings",),
             dedup_key="rebalance",
             min_interval_seconds=120.0,

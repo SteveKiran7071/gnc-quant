@@ -324,6 +324,18 @@ def test_ntfy_notifier_posts_headers_and_deduplicates_and_audit_logs_jsonl(
         assert received[0][0] == "/gnc-test-topic"
         assert "KILL SWITCH" in received[0][1]
         assert received[0][2] == "urgent"
+
+        # Routine buy/sell rebalances default to 'low' (silent on ntfy)
+        assert (
+            notifier.notify_rebalance(
+                order_summaries=["SPY: BUY 10 ($5,000, oto)"],
+                equity=100_000.0,
+                gross_exposure=0.50,
+                market_vol_z=0.1,
+            )
+            is True
+        )
+        assert received[1][2] == "low"
     finally:
         httpd.shutdown()
         httpd.server_close()

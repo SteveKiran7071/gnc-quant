@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     metrics_port: int = Field(default=8000, ge=1024, le=65535)
     ntfy_topic: SecretStr = Field(default=SecretStr(""))
     ntfy_server_url: str = "https://ntfy.sh"
+    ntfy_rebalance_priority: Literal["min", "low", "default", "high", "urgent"] = "low"
 
     def risk_envelope(self) -> RiskEnvelopeConfig:
         """Build a RiskEnvelopeConfig from active runtime settings."""

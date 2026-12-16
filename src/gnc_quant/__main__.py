@@ -421,6 +421,7 @@ def main(argv: list[str] | None = None) -> int:
             NtfyConfig(
                 topic=settings.ntfy_topic.get_secret_value(),
                 server_url=settings.ntfy_server_url,
+                rebalance_priority=settings.ntfy_rebalance_priority,
             )
         )
         notifier.notify_startup(
