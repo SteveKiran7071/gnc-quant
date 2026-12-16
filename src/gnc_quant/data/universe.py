@@ -68,6 +68,11 @@ class UniverseScreenerConfig(BaseModel):
         "BTC/USD",
         "ETH/USD",
     )
+    inverse_hedge_symbols: tuple[str, ...] = (
+        "SH",
+        "PSQ",
+        "TBF",
+    )
     snapshot_chunk_size: int = Field(default=1000, ge=50, le=2000)
     refresh_interval_hours: float = Field(default=6.0, ge=0.1)
 
@@ -212,10 +217,11 @@ class AlpacaUniverseScreener:
 
         ranked_eq = sorted(dollar_vols.keys(), key=lambda s: dollar_vols[s], reverse=True)
 
-        # Ensure anchor equities are always included for stable cross-asset sensors
+        # Ensure anchor equities and 1x inverse bear-hedge ETFs (SH, PSQ, TBF) are monitored
         selected_eq: list[str] = []
         anchor_eq = [s.upper() for s in self.config.anchor_symbols if "/" not in s]
-        for sym in anchor_eq:
+        inverse_eq = [s.upper() for s in self.config.inverse_hedge_symbols if "/" not in s]
+        for sym in (*anchor_eq, *inverse_eq):
             if sym not in selected_eq:
                 selected_eq.append(sym)
         for sym in ranked_eq:
