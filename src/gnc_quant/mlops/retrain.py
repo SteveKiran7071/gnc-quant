@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -145,6 +146,42 @@ def evaluate_predictor_on_lockbox(
     }
 
 
+def _cached_history_span_days(pq_path: Path) -> float:
+    """Return the UTC timestamp span (in days) of a cached Parquet file, or 0.0 if unreadable."""
+    if not pq_path.exists():
+        return 0.0
+    try:
+        ts_df = pd.read_parquet(pq_path, columns=["timestamp"], engine="pyarrow")
+    except Exception:
+        return 0.0
+    if ts_df.empty or "timestamp" not in ts_df.columns:
+        return 0.0
+    ts = pd.to_datetime(ts_df["timestamp"], utc=True)
+    return max(0.0, float((ts.max() - ts.min()).total_seconds() / 86_400.0))
+
+
+def _classify_symbols_for_refresh(
+    store: ParquetBarStore,
+    symbols: Iterable[str],
+    timeframe: str,
+    bootstrap_days: int,
+    min_span_tolerance_days: int = 30,
+) -> tuple[list[str], list[str]]:
+    """Split symbols into (needs_bootstrap_or_backfill, needs_incremental_refresh)."""
+    min_required_days = max(0, bootstrap_days - min_span_tolerance_days)
+    needs_bootstrap: list[str] = []
+    needs_refresh: list[str] = []
+    for sym in symbols:
+        pq_path = store.path_for(sym, timeframe)
+        if pq_path.exists() and (
+            bootstrap_days <= 0 or _cached_history_span_days(pq_path) >= min_required_days
+        ):
+            needs_refresh.append(sym)
+        else:
+            needs_bootstrap.append(sym)
+    return needs_bootstrap, needs_refresh
+
+
 def _load_or_refresh_universe_bars(
     data_dir: Path,
     timeframe: str,
@@ -164,28 +201,35 @@ def _load_or_refresh_universe_bars(
         fetcher = AlpacaHistoricalFetcher.from_settings(settings)
         end_dt = datetime.now(tz=UTC)
 
-        cached_names = {p.name for p in store.list_cached()}
-        missing_syms: list[str] = []
-        existing_syms: list[str] = []
-        for sym in universe.all_symbols:
-            slug = sym.strip().upper().replace("/", "_")
-            if f"{slug}_{timeframe}.parquet" in cached_names:
-                existing_syms.append(sym)
-            else:
-                missing_syms.append(sym)
+        missing_syms, existing_syms = _classify_symbols_for_refresh(
+            store=store,
+            symbols=universe.all_symbols,
+            timeframe=timeframe,
+            bootstrap_days=bootstrap_days,
+        )
+        print(
+            f"   Cache check: {len(missing_syms)} symbols need {bootstrap_days}d backfill, "
+            f"{len(existing_syms)} symbols need {refresh_days}d incremental refresh.",
+            flush=True,
+        )
 
         if missing_syms and bootstrap_days > 0:
             boot_start = end_dt - timedelta(days=bootstrap_days)
-            boot_map = fetcher.fetch_bars_batch(
-                symbols=missing_syms,
-                timeframe=timeframe,
-                start=boot_start,
-                end=end_dt,
-                chunk_size=15,
-            )
-            for sym, part in boot_map.items():
-                if not part.empty:
-                    store.upsert(part, symbol=sym, timeframe=timeframe)
+            step = timedelta(days=365)
+            cursor = boot_start
+            while cursor < end_dt:
+                chunk_end = min(cursor + step, end_dt)
+                boot_map = fetcher.fetch_bars_batch(
+                    symbols=missing_syms,
+                    timeframe=timeframe,
+                    start=cursor,
+                    end=chunk_end,
+                    chunk_size=15,
+                )
+                for sym, part in boot_map.items():
+                    if not part.empty:
+                        store.upsert(part, symbol=sym, timeframe=timeframe)
+                cursor = chunk_end
 
         if existing_syms:
             start_dt = end_dt - timedelta(days=refresh_days)
@@ -232,8 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--bootstrap-days",
         type=int,
-        default=365,
-        help="History window fetched for any uncached symbols on first run (default: 365).",
+        default=730,
+        help="History window fetched/backfilled for uncached or short caches (default: 730).",
     )
     parser.add_argument(
         "--skip-fetch",

@@ -20,6 +20,7 @@ from gnc_quant.data.schema import (
 from gnc_quant.data.storage import ParquetBarStore
 from gnc_quant.data.synthetic import DEFAULT_REGIMES, SyntheticRegime, generate_synthetic_bars
 from gnc_quant.data.universe import (
+    CASH_EQUIVALENT_ETFS,
     STABLECOIN_PAIRS,
     AlpacaUniverseScreener,
     ScreenedUniverse,
@@ -32,6 +33,7 @@ __all__ = [
     "AlpacaUniverseScreener",
     "AssetClass",
     "CANONICAL_COLUMNS",
+    "CASH_EQUIVALENT_ETFS",
     "DEFAULT_REGIMES",
     "NewsSentimentConfig",
     "ParquetBarStore",

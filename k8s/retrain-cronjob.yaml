@@ -42,7 +42,7 @@ spec:
                 - "--refresh-days"
                 - "10"
                 - "--bootstrap-days"
-                - "365"
+                - "730"
                 - "--epochs"
                 - "14"
                 - "--target-horizon"

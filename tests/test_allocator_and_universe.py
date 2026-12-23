@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,7 +14,13 @@ from gnc_quant.control import (
     ControllerConfig,
     CrossSectionalPortfolioAllocator,
 )
-from gnc_quant.data import ScreenedUniverse, generate_synthetic_bars
+from gnc_quant.data import (
+    CASH_EQUIVALENT_ETFS,
+    AlpacaUniverseScreener,
+    ScreenedUniverse,
+    UniverseScreenerConfig,
+    generate_synthetic_bars,
+)
 from gnc_quant.estimation import build_multi_asset_features
 from gnc_quant.execution import (
     BrokerSafetyConfig,
@@ -346,3 +353,50 @@ def test_allocator_reserves_slots_and_gross_cap_for_cooldown_locked_positions() 
     assert decisions["DIS"].direction == "flat"
     gross = sum(abs(d.target_weight) for d in decisions.values())
     assert gross <= 0.30 + 1e-9
+
+
+def test_universe_screener_excludes_cash_equivalent_etfs() -> None:
+    cfg = UniverseScreenerConfig(top_n_equities=10, include_all_crypto=False)
+    # Cash-parking T-bill ETFs must be excluded without overlapping anchors or inverse hedges
+    assert {"BIL", "SGOV", "SHV", "BOXX"} <= CASH_EQUIVALENT_ETFS
+    assert CASH_EQUIVALENT_ETFS.isdisjoint(set(cfg.anchor_symbols))
+    assert CASH_EQUIVALENT_ETFS.isdisjoint(set(cfg.inverse_hedge_symbols))
+
+    screener = AlpacaUniverseScreener.__new__(AlpacaUniverseScreener)
+    screener.config = cfg
+    screener.feed = None  # type: ignore[assignment]
+
+    fake_eq = [
+        SimpleNamespace(symbol="BIL", tradable=True, shortable=True, easy_to_borrow=True),
+        SimpleNamespace(symbol="SGOV", tradable=True, shortable=True, easy_to_borrow=True),
+        SimpleNamespace(symbol="SHV", tradable=True, shortable=True, easy_to_borrow=True),
+        SimpleNamespace(symbol="SPY", tradable=True, shortable=True, easy_to_borrow=True),
+        SimpleNamespace(symbol="AAPL", tradable=True, shortable=True, easy_to_borrow=True),
+        SimpleNamespace(symbol="SH", tradable=True, shortable=True, easy_to_borrow=True),
+    ]
+
+    class _FakeTrading:
+        def get_all_assets(self, req: object) -> list[SimpleNamespace]:
+            if str(getattr(req, "asset_class", "")).lower().endswith("crypto"):
+                return []
+            return fake_eq
+
+    class _FakeStockData:
+        def get_stock_snapshot(self, req: object) -> dict[str, SimpleNamespace]:
+            snaps: dict[str, SimpleNamespace] = {}
+            for sym in getattr(req, "symbol_or_symbols", []):
+                bar = SimpleNamespace(close=100.0, volume=1_000_000.0)
+                snaps[sym] = SimpleNamespace(daily_bar=bar, previous_daily_bar=bar)
+            return snaps
+
+    screener._trading = _FakeTrading()  # type: ignore[assignment]
+    screener._stock_data = _FakeStockData()  # type: ignore[assignment]
+    screener._crypto_data = None  # type: ignore[assignment]
+
+    uni = screener.scan()
+    assert "BIL" not in uni.equities
+    assert "SGOV" not in uni.equities
+    assert "SHV" not in uni.equities
+    assert "SPY" in uni.equities
+    assert "AAPL" in uni.equities
+    assert "SH" in uni.equities

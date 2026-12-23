@@ -39,6 +39,27 @@ STABLECOIN_PAIRS: frozenset[str] = frozenset(
     }
 )
 
+# Ultra-short T-bill / money-market / cash-parking ETFs whose near-zero volatility
+# inflates inverse-vol risk-adjusted scores (signal / vol) without adding real alpha.
+CASH_EQUIVALENT_ETFS: frozenset[str] = frozenset(
+    {
+        "BIL",
+        "SGOV",
+        "SHV",
+        "USFR",
+        "TFLO",
+        "JPST",
+        "MINT",
+        "PULS",
+        "GBIL",
+        "VGSH",
+        "BILS",
+        "TBIL",
+        "CLTL",
+        "BOXX",
+    }
+)
+
 
 class UniverseScreenerConfig(BaseModel):
     """Configuration for Stage-1 full-universe liquidity & tradability screening."""
@@ -73,6 +94,7 @@ class UniverseScreenerConfig(BaseModel):
         "PSQ",
         "TBF",
     )
+    excluded_equity_symbols: frozenset[str] = CASH_EQUIVALENT_ETFS
     snapshot_chunk_size: int = Field(default=1000, ge=50, le=2000)
     refresh_interval_hours: float = Field(default=6.0, ge=0.1)
 
@@ -155,12 +177,17 @@ class AlpacaUniverseScreener:
         """Scan ALL active tradable Alpaca equities and crypto and return the Top-N liquid set."""
         t0 = time.perf_counter()
 
-        # 1. Discover all active, tradable US equities
+        # 1. Discover all active, tradable US equities (excluding T-bill/cash-parking ETFs)
+        excluded_eq = {s.upper() for s in self.config.excluded_equity_symbols}
         eq_assets = self._trading.get_all_assets(
             GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY)
         )
         tradable_eq = [
-            a for a in eq_assets if a.tradable and _CLEAN_EQUITY_SYMBOL.match(str(a.symbol))
+            a
+            for a in eq_assets
+            if a.tradable
+            and _CLEAN_EQUITY_SYMBOL.match(str(a.symbol))
+            and str(a.symbol).upper() not in excluded_eq
         ]
         shortable_set = {
             str(a.symbol).upper()

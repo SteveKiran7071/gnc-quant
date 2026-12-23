@@ -23,7 +23,12 @@ from gnc_quant.control import (
     CrossSectionalPortfolioAllocator,
     DirectionCall,
 )
-from gnc_quant.data import ScreenedUniverse, is_crypto_symbol, timeframe_to_seconds
+from gnc_quant.data import (
+    CASH_EQUIVALENT_ETFS,
+    ScreenedUniverse,
+    is_crypto_symbol,
+    timeframe_to_seconds,
+)
 from gnc_quant.estimation import KalmanConfig, build_multi_asset_features
 from gnc_quant.execution.broker import (
     OrderReceipt,
@@ -344,8 +349,10 @@ class PaperTradingLoop:
                     else 0.0
                 )
                 last_t = self._last_trade_mono.get(sym)
+                is_cash_etf = sym in CASH_EQUIVALENT_ETFS
                 is_locked = (
-                    held_pos is not None
+                    not is_cash_etf
+                    and held_pos is not None
                     and self.config.min_hold_seconds > 0.0
                     and last_t is not None
                     and (now_mono - last_t) < self.config.min_hold_seconds
@@ -353,7 +360,7 @@ class PaperTradingLoop:
                 candidates.append(
                     AssetCandidate(
                         symbol=sym,
-                        raw_signal=filt_sig,
+                        raw_signal=0.0 if is_cash_etf else filt_sig,
                         annual_vol=float(row["kf_annual_vol"]),
                         is_shortable=(
                             margin_short_ok

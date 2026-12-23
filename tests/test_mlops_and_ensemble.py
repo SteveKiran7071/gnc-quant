@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from gnc_quant.data import generate_synthetic_bars
+from gnc_quant.data import ParquetBarStore, generate_synthetic_bars
 from gnc_quant.estimation import build_multi_asset_features
 from gnc_quant.mlops import (
     ModelRegistry,
@@ -16,6 +16,7 @@ from gnc_quant.mlops import (
     PromotionGateConfig,
     evaluate_promotion_gate,
 )
+from gnc_quant.mlops.retrain import _cached_history_span_days, _classify_symbols_for_refresh
 from gnc_quant.models import (
     AdaptiveEnsembleConfig,
     AdaptiveEnsemblePredictor,
@@ -181,3 +182,37 @@ def test_universal_lgbm_train_save_and_reload(tmp_path: Path) -> None:
     assert sigs.shape == (20,)
     assert np.all(np.isfinite(sigs))
     assert np.all((sigs >= -1.0) & (sigs <= 1.0))
+
+
+def test_retrain_cache_classifier_triggers_backfill_for_short_history(tmp_path: Path) -> None:
+    store = ParquetBarStore(root_dir=tmp_path)
+
+    def _make_span_df(sym: str, days: int) -> pd.DataFrame:
+        ts = pd.date_range("2024-01-01", periods=2, freq=f"{days}D", tz="UTC")
+        return pd.DataFrame(
+            {
+                "timestamp": ts,
+                "symbol": [sym, sym],
+                "open": [100.0, 101.0],
+                "high": [101.0, 102.0],
+                "low": [99.0, 100.0],
+                "close": [100.5, 101.5],
+                "volume": [1000.0, 1100.0],
+            }
+        )
+
+    spy_path = store.save(_make_span_df("SPY", days=725), symbol="SPY", timeframe="1Hour")
+    qqq_path = store.save(_make_span_df("QQQ", days=365), symbol="QQQ", timeframe="1Hour")
+    assert _cached_history_span_days(spy_path) == pytest.approx(725.0)
+    assert _cached_history_span_days(qqq_path) == pytest.approx(365.0)
+
+    needs_boot, needs_refresh = _classify_symbols_for_refresh(
+        store=store,
+        symbols=("SPY", "QQQ", "NVDA"),
+        timeframe="1Hour",
+        bootstrap_days=730,
+    )
+    # SPY already has ~2 years (>= 700d) -> incremental refresh only
+    # QQQ has only 1 year (365d < 700d) and NVDA is uncached -> full 730d backfill
+    assert needs_refresh == ["SPY"]
+    assert needs_boot == ["QQQ", "NVDA"]
