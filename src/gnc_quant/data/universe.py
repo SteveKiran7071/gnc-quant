@@ -20,7 +20,7 @@ from alpaca.trading.enums import AssetClass, AssetStatus
 from alpaca.trading.requests import GetAssetsRequest
 from pydantic import BaseModel, Field
 
-from gnc_quant.config import Settings
+from gnc_quant.config import LIVE_TRADING_CONFIRMATION_PHRASE, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -124,22 +124,35 @@ class AlpacaUniverseScreener:
         secret_key: str,
         config: UniverseScreenerConfig | None = None,
         feed: DataFeed = DataFeed.IEX,
+        trading_mode: str = "paper",
+        confirm_live_trading: str = "",
     ) -> None:
-        if not api_key.strip() or not secret_key.strip():
-            raise RuntimeError("Alpaca Paper API credentials are required for universe screening.")
+        clean_key = api_key.strip()
+        clean_secret = secret_key.strip()
+        if not clean_key or not clean_secret:
+            raise RuntimeError("Alpaca API credentials are required for universe screening.")
+        mode = trading_mode.strip().lower()
+        if mode == "live" and confirm_live_trading.strip() != LIVE_TRADING_CONFIRMATION_PHRASE:
+            raise RuntimeError(
+                "Refusing to connect universe screener to live endpoint without confirmation."
+            )
+        if mode not in ("paper", "live"):
+            raise RuntimeError(f"Unsupported trading_mode for universe screener: '{trading_mode}'.")
+
         self.config = config or UniverseScreenerConfig()
         self.feed = feed
-        # Hard paper-only lock on TradingClient
         self._trading = TradingClient(
-            api_key=api_key.strip(), secret_key=secret_key.strip(), paper=True
+            api_key=clean_key,
+            secret_key=clean_secret,
+            paper=(mode != "live"),
         )
         self._stock_data = StockHistoricalDataClient(
-            api_key=api_key.strip(),
-            secret_key=secret_key.strip(),
+            api_key=clean_key,
+            secret_key=clean_secret,
         )
         self._crypto_data = CryptoHistoricalDataClient(
-            api_key=api_key.strip(),
-            secret_key=secret_key.strip(),
+            api_key=clean_key,
+            secret_key=clean_secret,
         )
         self._cached: ScreenedUniverse | None = None
         self._cached_at: float = 0.0
@@ -156,6 +169,8 @@ class AlpacaUniverseScreener:
             secret_key=settings.alpaca_secret_key.get_secret_value(),
             config=config,
             feed=feed,
+            trading_mode=settings.trading_mode,
+            confirm_live_trading=settings.confirm_live_trading,
         )
 
     def get_universe(self, force_refresh: bool = False) -> ScreenedUniverse:

@@ -9,7 +9,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Literal, Protocol
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -85,6 +86,34 @@ class LoopConfig(BaseModel):
         default=True,
         description="Scale broker OTO stop-loss distance using live Kalman daily volatility.",
     )
+    pdt_guard: bool = Field(
+        default=False,
+        description="Prevent same-day voluntary equity exits on sub-$25k margin accounts (PDT).",
+    )
+    max_pdt_daytrades: int = Field(
+        default=2,
+        ge=0,
+        le=3,
+        description="Stop voluntary same-day exits once rolling 5d daytrade_count hits this cap.",
+    )
+    cash_settlement_guard: bool = Field(
+        default=False,
+        description="Restrict US equity buys to settled cash (prevents Cash-account GFVs).",
+    )
+    account_type: Literal["auto", "cash", "margin"] = "auto"
+    min_equity_floor_usd: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Hard all-time account equity floor in USD (0.0 disables).",
+    )
+
+
+def _today_us_eastern_iso() -> str:
+    """Return today's US/Eastern calendar date (YYYY-MM-DD) for PDT tracking."""
+    try:
+        return datetime.now(tz=ZoneInfo("America/New_York")).date().isoformat()
+    except Exception:
+        return datetime.now(tz=UTC).date().isoformat()
 
 
 @dataclass(frozen=True)
@@ -147,6 +176,8 @@ class PaperTradingLoop:
         self._ema_signals: dict[str, float] = {}
         self._last_trade_mono: dict[str, float] = {}
         self._last_rebalance_bar_ts: dict[str, pd.Timestamp] = {}
+        self._equity_opened_date_et: dict[str, str] = {}
+        self._pdt_hydrated_date_et: str = ""
         self._stop_event = threading.Event()
 
     def request_stop(self) -> None:
@@ -331,13 +362,40 @@ class PaperTradingLoop:
         # 3. Portfolio-Level Automated Long / Flat / Short Allocation (when allocator is enabled)
         acct = self.broker.get_account()
         open_positions = {p.symbol: p for p in self.broker.get_all_positions()}
+        today_et = _today_us_eastern_iso()
+        effective_is_cash = (self.config.account_type == "cash") or (
+            self.config.account_type == "auto" and acct.is_cash_account
+        )
+        pdt_active = self.config.pdt_guard and (not effective_is_cash) and (acct.equity < 25_000.0)
+        cash_guard_active = self.config.cash_settlement_guard or effective_is_cash
+        equity_floor_breached = (
+            self.config.min_equity_floor_usd > 0.0
+            and acct.equity <= self.config.min_equity_floor_usd
+        )
+        if equity_floor_breached:
+            logger.critical(
+                "HARD EQUITY FLOOR BREACHED: equity=$%.2f <= floor=$%.2f. Halting & flattening!",
+                acct.equity,
+                self.config.min_equity_floor_usd,
+            )
+
+        # Hydrate today's filled equity entries once per Eastern day so PDT survives restarts
+        if pdt_active and self._pdt_hydrated_date_et != today_et:
+            for entry_sym in self.broker.get_today_equity_entry_symbols():
+                self._equity_opened_date_et[entry_sym] = today_et
+            self._pdt_hydrated_date_et = today_et
+
         alloc_decisions = None
         market_vol_z = self._estimate_market_vol_z(fused_features)
         if self.allocator is not None:
             min_short_eq = getattr(
                 getattr(self.broker, "safety", None), "min_short_equity_usd", 2_000.0
             )
-            margin_short_ok = acct.equity >= float(min_short_eq)
+            margin_short_ok = (
+                (not effective_is_cash)
+                and acct.shorting_enabled
+                and (acct.equity >= float(min_short_eq))
+            )
             corr_map = self._compute_return_correlations(fused_features, list(scored.keys()))
             candidates = []
             now_mono = time.monotonic()
@@ -350,17 +408,33 @@ class PaperTradingLoop:
                 )
                 last_t = self._last_trade_mono.get(sym)
                 is_cash_etf = sym in CASH_EQUIVALENT_ETFS
+                is_pdt_locked = (
+                    pdt_active
+                    and not equity_floor_breached
+                    and held_pos is not None
+                    and not is_crypto_symbol(sym)
+                    and (
+                        self._equity_opened_date_et.get(sym) == today_et
+                        or acct.daytrade_count >= self.config.max_pdt_daytrades
+                    )
+                )
                 is_locked = (
                     not is_cash_etf
+                    and not equity_floor_breached
                     and held_pos is not None
-                    and self.config.min_hold_seconds > 0.0
-                    and last_t is not None
-                    and (now_mono - last_t) < self.config.min_hold_seconds
+                    and (
+                        is_pdt_locked
+                        or (
+                            self.config.min_hold_seconds > 0.0
+                            and last_t is not None
+                            and (now_mono - last_t) < self.config.min_hold_seconds
+                        )
+                    )
                 )
                 candidates.append(
                     AssetCandidate(
                         symbol=sym,
-                        raw_signal=0.0 if is_cash_etf else filt_sig,
+                        raw_signal=0.0 if (is_cash_etf or equity_floor_breached) else filt_sig,
                         annual_vol=float(row["kf_annual_vol"]),
                         is_shortable=(
                             margin_short_ok
@@ -451,7 +525,8 @@ class PaperTradingLoop:
                     final_target = (
                         0.0
                         if (
-                            dec.direction == "flat"
+                            equity_floor_breached
+                            or dec.direction == "flat"
                             or action.kill_switch_active
                             or action.stop_loss_triggered
                         )
@@ -464,7 +539,7 @@ class PaperTradingLoop:
                         target_weight=final_target,
                         applied_delta=final_target - current_weight,
                         daily_drawdown=action.daily_drawdown,
-                        kill_switch_active=action.kill_switch_active,
+                        kill_switch_active=action.kill_switch_active or equity_floor_breached,
                         stop_loss_triggered=action.stop_loss_triggered,
                     )
                 else:
@@ -478,6 +553,17 @@ class PaperTradingLoop:
                         price=latest_price,
                         timestamp=latest_ts,
                     )
+                    if equity_floor_breached:
+                        action = ControlAction(
+                            raw_signal=action.raw_signal,
+                            filtered_signal=action.filtered_signal,
+                            vol_scaled_weight=0.0,
+                            target_weight=0.0,
+                            applied_delta=-current_weight,
+                            daily_drawdown=action.daily_drawdown,
+                            kill_switch_active=True,
+                            stop_loss_triggered=action.stop_loss_triggered,
+                        )
                     direction = (
                         "long"
                         if action.target_weight > 1e-6
@@ -537,6 +623,13 @@ class PaperTradingLoop:
         planned.sort(key=lambda item: item[0])
         phase_a_traded = False
         refreshed_for_phase_b = False
+        remaining_settled_cash = (
+            acct.settled_cash if acct.settled_cash is not None else max(0.0, acct.cash)
+        )
+        safety_obj = getattr(self.broker, "safety", None)
+        min_buy_notional = (
+            safety_obj.effective_min_order_notional(acct.equity) if safety_obj is not None else 1.0
+        )
 
         for (
             phase,
@@ -555,6 +648,8 @@ class PaperTradingLoop:
             try:
                 if phase == 1 and phase_a_traded and not refreshed_for_phase_b:
                     acct = self.broker.get_account()
+                    if acct.settled_cash is not None:
+                        remaining_settled_cash = min(remaining_settled_cash, acct.settled_cash)
                     refreshed_for_phase_b = True
 
                 is_crypto = is_crypto_symbol(sym)
@@ -562,7 +657,11 @@ class PaperTradingLoop:
                 receipt: OrderReceipt | None = None
 
                 if needs_trade:
-                    is_emergency = action.kill_switch_active or action.stop_loss_triggered
+                    is_emergency = (
+                        action.kill_switch_active
+                        or action.stop_loss_triggered
+                        or equity_floor_breached
+                    )
                     ac_key = "crypto" if is_crypto else "equity"
                     last_t = self._last_trade_mono.get(sym)
                     in_cooldown = (
@@ -571,12 +670,46 @@ class PaperTradingLoop:
                         and last_t is not None
                         and (time.monotonic() - last_t) < self.config.min_hold_seconds
                     )
-                    if not is_crypto and not equity_market_open:
+                    is_pdt_blocked = (
+                        pdt_active
+                        and not is_emergency
+                        and not is_crypto
+                        and phase == 0
+                        and pos is not None
+                        and (
+                            self._equity_opened_date_et.get(sym) == today_et
+                            or acct.daytrade_count >= self.config.max_pdt_daytrades
+                        )
+                    )
+                    exec_target_weight = action.target_weight
+                    is_unsettled_blocked = False
+                    if (
+                        cash_guard_active
+                        and not is_crypto
+                        and phase == 1
+                        and exec_target_weight > current_weight
+                        and acct.equity > 0.0
+                    ):
+                        desired_buy_usd = (exec_target_weight - current_weight) * acct.equity
+                        if remaining_settled_cash < min_buy_notional:
+                            is_unsettled_blocked = True
+                        elif desired_buy_usd > remaining_settled_cash:
+                            exec_target_weight = current_weight + (
+                                remaining_settled_cash / acct.equity
+                            )
+
+                    if equity_floor_breached and phase == 1:
+                        skip_reason = "equity_floor_halt"
+                    elif not is_crypto and not equity_market_open:
                         skip_reason = "mkt_closed"
                     elif not is_emergency and not rebalance_due.get(ac_key, True):
                         skip_reason = "await_bar_close"
                     elif not is_emergency and sym in open_working_symbols:
                         skip_reason = "in_flight"
+                    elif is_pdt_blocked:
+                        skip_reason = "pdt_next_day_hold"
+                    elif is_unsettled_blocked:
+                        skip_reason = "unsettled_cash"
                     elif in_cooldown:
                         skip_reason = "cooldown"
                     else:
@@ -590,7 +723,7 @@ class PaperTradingLoop:
                         )
                         receipt = self.broker.rebalance_to_weight(
                             symbol=sym,
-                            target_weight=action.target_weight,
+                            target_weight=exec_target_weight,
                             price=latest_price,
                             equity=acct.equity,
                             emergency_flatten=is_emergency,
@@ -604,6 +737,12 @@ class PaperTradingLoop:
                             self._last_trade_mono[sym] = time.monotonic()
                             if phase == 0:
                                 phase_a_traded = True
+                            if not is_crypto and receipt.side == "buy":
+                                self._equity_opened_date_et[sym] = today_et
+                                if cash_guard_active:
+                                    remaining_settled_cash = max(
+                                        0.0, remaining_settled_cash - receipt.notional_usd
+                                    )
                             self.metrics.record_order(
                                 symbol=sym,
                                 side=receipt.side,

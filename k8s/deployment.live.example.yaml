@@ -1,0 +1,137 @@
+# Template for LIVE real-money Alpaca deployment on kiran (k3s).
+#
+# Safety checklist before applying:
+# 1. Create a SEPARATE k8s Secret with your Live Alpaca API keys (AK...):
+#      kubectl -n trading create secret generic alpaca-live-credentials \
+#        --from-literal=ALPACA_API_KEY='AK...' \
+#        --from-literal=ALPACA_SECRET_KEY='...'
+# 2. Keep retrain-cronjob.yaml on alpaca-paper-credentials (retrainer never needs live trading keys).
+# 3. Run with "--dry-run" for 1 full market day first to verify live auth, account type, and signals.
+# 4. Set CONFIRM_LIVE_TRADING to "I_UNDERSTAND_REAL_MONEY" and remove "--dry-run" when ready.
+# 5. Adjust --min-equity-floor to your hard stop-loss floor (e.g. "85" for a $100 live account).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnc-quant-trader
+  namespace: trading
+  labels:
+    app: gnc-quant-trader
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: gnc-quant-trader
+  template:
+    metadata:
+      labels:
+        app: gnc-quant-trader
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: trader
+          image: gnc-quant:latest
+          imagePullPolicy: Never
+          args:
+            - "--dry-run"
+            - "--full-universe"
+            - "--top-n-equities"
+            - "50"
+            - "--strategy"
+            - "ensemble"
+            - "--onnx-model"
+            - "/app/models/universal_gnc_sequence.onnx"
+            - "--lgbm-model"
+            - "/app/models/universal_gnc_lgbm.txt"
+            - "--model-version-file"
+            - "/app/models/champion_version.json"
+            - "--shared-models-dir"
+            - "/data/models"
+            - "--ensemble-state"
+            - "/data/state/ensemble_state.json"
+            - "--audit-log"
+            - "/data/state/trade_audit_live.jsonl"
+            - "--max-longs"
+            - "6"
+            - "--max-shorts"
+            - "4"
+            - "--entry-threshold"
+            - "0.18"
+            - "--exit-threshold"
+            - "0.10"
+            - "--min-hold-minutes"
+            - "55"
+            - "--completed-bars-only"
+            - "--cash-settlement-guard"
+            - "--pdt-guard"
+            - "--min-equity-floor"
+            - "85"
+            - "--crypto-entry-threshold"
+            - "0.26"
+            - "--max-pair-corr"
+            - "0.78"
+            - "--news-sentiment"
+            - "--news-max-tilt"
+            - "0.10"
+            - "--max-position-weight"
+            - "0.15"
+            - "--max-gross"
+            - "1.0"
+            - "--max-short-exposure"
+            - "0.40"
+            - "--timeframe"
+            - "1Hour"
+            - "--poll-seconds"
+            - "300"
+            - "--ema-alpha"
+            - "0.12"
+            - "--deadband"
+            - "0.035"
+          ports:
+            - name: metrics
+              containerPort: 8000
+          env:
+            - name: TRADING_MODE
+              value: "live"
+            - name: CONFIRM_LIVE_TRADING
+              value: "REPLACE_WITH_I_UNDERSTAND_REAL_MONEY"
+            - name: ACCOUNT_TYPE
+              value: "auto"
+            - name: TARGET_ANNUAL_VOL
+              value: "0.20"
+          envFrom:
+            - secretRef:
+                name: alpaca-live-credentials
+            - secretRef:
+                name: gnc-quant-alerts
+                optional: true
+          volumeMounts:
+            - name: gnc-data
+              mountPath: /data
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "160Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+      volumes:
+        - name: gnc-data
+          persistentVolumeClaim:
+            claimName: gnc-quant-data

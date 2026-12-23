@@ -8,6 +8,8 @@ import time
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderClass, OrderSide, OrderType, QueryOrderStatus, TimeInForce
@@ -19,7 +21,7 @@ from alpaca.trading.requests import (
 )
 from pydantic import BaseModel, Field
 
-from gnc_quant.config import Settings
+from gnc_quant.config import LIVE_TRADING_CONFIRMATION_PHRASE, Settings
 from gnc_quant.data.schema import is_crypto_symbol
 
 logger = logging.getLogger(__name__)
@@ -62,11 +64,16 @@ class BrokerSafetyConfig(BaseModel):
 
 @dataclass(frozen=True)
 class AccountSnapshot:
-    """Point-in-time paper account valuation."""
+    """Point-in-time brokerage account valuation and compliance telemetry."""
 
     equity: float
     cash: float
     buying_power: float
+    settled_cash: float | None = None
+    daytrade_count: int = 0
+    is_cash_account: bool = False
+    pattern_day_trader: bool = False
+    shorting_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -152,6 +159,10 @@ class PaperBroker(ABC):
         """Return symbols that currently have an open non-stop (market/limit) order in flight."""
         return set()
 
+    def get_today_equity_entry_symbols(self) -> set[str]:
+        """Return US equity symbols with filled opening orders earlier today (for PDT tracking)."""
+        return set()
+
     @abstractmethod
     def rebalance_to_weight(
         self,
@@ -180,7 +191,7 @@ def _canonicalize_position_symbol(raw_symbol: str) -> str:
 
 
 class AlpacaPaperBroker(PaperBroker):
-    """Alpaca Paper Trading broker with hardcoded ``paper=True`` and Long/Short OTO guards."""
+    """Alpaca Trading broker with dual-key paper/live interlock and Long/Short OTO guards."""
 
     def __init__(
         self,
@@ -188,24 +199,49 @@ class AlpacaPaperBroker(PaperBroker):
         secret_key: str,
         safety: BrokerSafetyConfig | None = None,
         trading_mode: str = "paper",
+        confirm_live_trading: str = "",
     ) -> None:
-        if trading_mode != "paper":
+        mode = trading_mode.strip().lower()
+        clean_key = api_key.strip()
+        clean_secret = secret_key.strip()
+
+        if mode == "live":
+            if confirm_live_trading.strip() != LIVE_TRADING_CONFIRMATION_PHRASE:
+                raise RuntimeError(
+                    "Refusing to initialize live broker without exact confirmation phrase "
+                    f"({LIVE_TRADING_CONFIRMATION_PHRASE})."
+                )
+            if clean_key.startswith("PK"):
+                raise RuntimeError(
+                    "Refusing to initialize live broker with an Alpaca Paper API key (PK...)."
+                )
+        elif mode == "paper":
+            if clean_key.startswith("AK"):
+                raise RuntimeError(
+                    "Refusing to initialize paper broker with an Alpaca Live API key (AK...)."
+                )
+        else:
+            raise RuntimeError(f"Unsupported trading_mode: '{trading_mode}'.")
+
+        if not clean_key or not clean_secret:
             raise RuntimeError(
-                f"Refusing to initialize broker in non-paper mode: '{trading_mode}'."
-            )
-        if not api_key.strip() or not secret_key.strip():
-            raise RuntimeError(
-                "Alpaca Paper API credentials are missing. "
+                "Alpaca API credentials are missing. "
                 "Set ALPACA_API_KEY and ALPACA_SECRET_KEY in .env or k8s Secret."
             )
 
+        self.trading_mode = mode
         self.safety = safety or BrokerSafetyConfig()
         self._rate_limiter = SlidingWindowRateLimiter(self.safety.max_orders_per_minute)
-        # Hard safety interlock: paper=True is unconditionally locked.
+        use_paper = mode != "live"
+        if not use_paper:
+            logger.warning(
+                "LIVE REAL-MONEY TRADING MODE ARMED (dry_run=%s). All risk interlocks active.",
+                self.safety.dry_run,
+            )
         self._client = TradingClient(
-            api_key=api_key.strip(),
-            secret_key=secret_key.strip(),
-            paper=True,
+            api_key=clean_key,
+            secret_key=clean_secret,
+            paper=use_paper,
         )
 
     @classmethod
@@ -219,14 +255,28 @@ class AlpacaPaperBroker(PaperBroker):
             secret_key=settings.alpaca_secret_key.get_secret_value(),
             safety=safety,
             trading_mode=settings.trading_mode,
+            confirm_live_trading=settings.confirm_live_trading,
         )
 
     def get_account(self) -> AccountSnapshot:
         acct = self._client.get_account()
+        mult = float(getattr(acct, "multiplier", 2) or 2)
+        is_cash = mult <= 1.0
+        cash_val = float(acct.cash)
+        raw_nmbp = getattr(acct, "non_marginable_buying_power", None)
+        if is_cash and raw_nmbp is not None:
+            settled_cash = max(0.0, float(raw_nmbp))
+        else:
+            settled_cash = max(0.0, cash_val)
         return AccountSnapshot(
             equity=float(acct.equity),
-            cash=float(acct.cash),
+            cash=cash_val,
             buying_power=float(acct.buying_power),
+            settled_cash=settled_cash,
+            daytrade_count=int(getattr(acct, "daytrade_count", 0) or 0),
+            is_cash_account=is_cash,
+            pattern_day_trader=bool(getattr(acct, "pattern_day_trader", False)),
+            shorting_enabled=bool(getattr(acct, "shorting_enabled", not is_cash)),
         )
 
     def get_all_positions(self) -> list[PositionSnapshot]:
@@ -286,6 +336,30 @@ class AlpacaPaperBroker(PaperBroker):
         except Exception:
             logger.warning("Failed to query open working orders from Alpaca.")
         return working
+
+    def get_today_equity_entry_symbols(self) -> set[str]:
+        """Return US equity symbols with filled orders since midnight US/Eastern (PDT guard)."""
+        entries: set[str] = set()
+        try:
+            et_tz = ZoneInfo("America/New_York")
+            now_et = datetime.now(tz=et_tz)
+            midnight_utc = now_et.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+            orders = self._client.get_orders(
+                GetOrdersRequest(status=QueryOrderStatus.CLOSED, after=midnight_utc, limit=200)
+            )
+            for order in orders:
+                status = str(getattr(order, "status", "")).lower()
+                if "filled" not in status:
+                    continue
+                raw_sym = str(getattr(order, "symbol", "")).upper()
+                if not raw_sym or is_crypto_symbol(raw_sym):
+                    continue
+                side = str(getattr(order, "side", "")).lower()
+                if "buy" in side:
+                    entries.add(raw_sym)
+        except Exception:
+            logger.warning("Failed to hydrate today's equity entries for PDT guard.")
+        return entries
 
     def _cancel_open_orders_for_symbol(self, symbol: str) -> None:
         """Cancel open stop-loss / pending orders for ``symbol`` before trimming or closing."""
@@ -371,7 +445,9 @@ class AlpacaPaperBroker(PaperBroker):
                 return None
 
         # Defense-in-depth: Alpaca spot crypto and sub-$2k accounts cannot short
-        if target_weight < 0.0 and (is_crypto or equity < self.safety.min_short_equity_usd):
+        if target_weight < 0.0 and (
+            is_crypto or self._is_cash_account or equity < self.safety.min_short_equity_usd
+        ):
             target_weight = 0.0
 
         pos = self.get_position(sym)
@@ -557,11 +633,18 @@ class SimulatedPaperBroker(PaperBroker):
         initial_cash: float = 100_000.0,
         safety: BrokerSafetyConfig | None = None,
         equity_market_open: bool = True,
+        is_cash_account: bool = False,
+        settled_cash: float | None = None,
+        daytrade_count: int = 0,
     ) -> None:
         self.safety = safety or BrokerSafetyConfig()
         self._equity_market_open = equity_market_open
         self._open_working_symbols: set[str] = set()
+        self._today_equity_entries: set[str] = set()
         self._cash = float(initial_cash)
+        self._is_cash_account = bool(is_cash_account)
+        self._settled_cash = float(initial_cash) if settled_cash is None else float(settled_cash)
+        self._daytrade_count = int(daytrade_count)
         self._positions: dict[str, tuple[float, float]] = {}  # sym -> (qty, avg_entry)
         self._last_prices: dict[str, float] = {}
         self._rate_limiter = SlidingWindowRateLimiter(self.safety.max_orders_per_minute)
@@ -574,11 +657,23 @@ class SimulatedPaperBroker(PaperBroker):
     def set_open_working_symbols(self, symbols: set[str]) -> None:
         self._open_working_symbols = {s.strip().upper() for s in symbols}
 
+    def set_settled_cash(self, settled_cash: float) -> None:
+        self._settled_cash = max(0.0, float(settled_cash))
+
+    def set_daytrade_count(self, count: int) -> None:
+        self._daytrade_count = max(0, int(count))
+
+    def set_today_equity_entries(self, symbols: set[str]) -> None:
+        self._today_equity_entries = {s.strip().upper() for s in symbols}
+
     def is_equity_market_open(self) -> bool:
         return self._equity_market_open
 
     def get_open_working_order_symbols(self) -> set[str]:
         return set(self._open_working_symbols)
+
+    def get_today_equity_entry_symbols(self) -> set[str]:
+        return set(self._today_equity_entries)
 
     def update_market_price(self, symbol: str, price: float) -> None:
         self._last_prices[symbol.strip().upper()] = float(price)
@@ -589,7 +684,21 @@ class SimulatedPaperBroker(PaperBroker):
             for sym, (qty, avg_px) in self._positions.items()
         )
         equity = self._cash + pos_val
-        return AccountSnapshot(equity=equity, cash=self._cash, buying_power=max(equity, 0.0))
+        settled = (
+            min(max(self._settled_cash, 0.0), max(self._cash, 0.0))
+            if self._is_cash_account
+            else max(self._cash, 0.0)
+        )
+        return AccountSnapshot(
+            equity=equity,
+            cash=self._cash,
+            buying_power=max(equity, 0.0),
+            settled_cash=settled,
+            daytrade_count=self._daytrade_count,
+            is_cash_account=self._is_cash_account,
+            pattern_day_trader=False,
+            shorting_enabled=not self._is_cash_account,
+        )
 
     def get_all_positions(self) -> list[PositionSnapshot]:
         out: list[PositionSnapshot] = []
@@ -650,7 +759,9 @@ class SimulatedPaperBroker(PaperBroker):
             if sym in in_flight:
                 return None
 
-        if target_weight < 0.0 and (is_crypto or equity < self.safety.min_short_equity_usd):
+        if target_weight < 0.0 and (
+            is_crypto or self._is_cash_account or equity < self.safety.min_short_equity_usd
+        ):
             target_weight = 0.0
 
         self._last_prices[sym] = float(price)
@@ -732,6 +843,8 @@ class SimulatedPaperBroker(PaperBroker):
         prev_qty, prev_avg = self._positions.get(sym, (0.0, price))
         new_qty = prev_qty + signed_qty
         self._cash -= signed_qty * price
+        if self._is_cash_account and signed_qty > 0.0:
+            self._settled_cash = max(0.0, self._settled_cash - (signed_qty * price))
 
         if abs(new_qty) < 1e-9:
             self._positions.pop(sym, None)

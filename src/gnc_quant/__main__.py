@@ -219,7 +219,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run with Alpaca data & account reads, but do not submit real paper orders.",
+        help="Run with Alpaca data & account reads, but do not submit real orders.",
+    )
+    parser.add_argument(
+        "--pdt-guard",
+        action="store_true",
+        help="Block same-day voluntary equity exits on sub-$25k Margin accounts (PDT rule).",
+    )
+    parser.add_argument(
+        "--cash-settlement-guard",
+        action="store_true",
+        help="Only buy US equities using settled cash (prevents Cash-account GFVs).",
+    )
+    parser.add_argument(
+        "--min-equity-floor",
+        type=float,
+        default=None,
+        help="Hard all-time USD equity floor; flattens & halts trading if equity drops below it.",
     )
     parser.add_argument(
         "--simulate",
@@ -386,9 +402,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             batch_bar_provider = _batch_provider
+            mode_banner = "LIVE REAL-MONEY" if settings.trading_mode == "live" else "PAPER"
             logger.info(
-                "Starting GNC-Quant in FULL-UNIVERSE ALPACA PAPER mode "
+                "Starting GNC-Quant in FULL-UNIVERSE ALPACA %s mode "
                 "(dry_run=%s, top_n_equities=%d, Long/Flat/Short allocator active)",
+                mode_banner,
                 args.dry_run,
                 args.top_n_equities,
             )
@@ -402,8 +420,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             bar_provider = _single_provider
+            mode_banner = "LIVE REAL-MONEY" if settings.trading_mode == "live" else "PAPER"
             logger.info(
-                "Starting GNC-Quant in ALPACA PAPER mode (dry_run=%s, symbols=%s)",
+                "Starting GNC-Quant in ALPACA %s mode (dry_run=%s, symbols=%s)",
+                mode_banner,
                 args.dry_run,
                 symbols,
             )
@@ -486,6 +506,11 @@ def main(argv: list[str] | None = None) -> int:
         mode=settings.trading_mode,
         watchdog_timeout_seconds=watchdog_sec,
     )
+    eff_equity_floor = (
+        max(0.0, float(args.min_equity_floor))
+        if args.min_equity_floor is not None
+        else settings.min_equity_floor_usd
+    )
     loop = PaperTradingLoop(
         broker=broker,
         bar_provider=bar_provider,
@@ -508,6 +533,10 @@ def main(argv: list[str] | None = None) -> int:
             strategy_name=strategy_label,
             min_hold_seconds=0.0 if args.simulate else max(0.0, args.min_hold_minutes * 60.0),
             completed_bars_only=(args.completed_bars_only and not args.simulate),
+            pdt_guard=args.pdt_guard,
+            cash_settlement_guard=args.cash_settlement_guard,
+            account_type=settings.account_type,
+            min_equity_floor_usd=eff_equity_floor,
         ),
         controller_config=ctrl_cfg,
     )

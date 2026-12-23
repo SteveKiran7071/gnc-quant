@@ -46,7 +46,7 @@ from gnc_quant.telemetry import (
 
 
 def test_alpaca_paper_broker_rejects_live_mode_and_missing_keys() -> None:
-    with pytest.raises(RuntimeError, match="non-paper"):
+    with pytest.raises(RuntimeError, match="confirmation phrase"):
         AlpacaPaperBroker(api_key="k", secret_key="s", trading_mode="live")
 
     with pytest.raises(RuntimeError, match="credentials are missing"):
